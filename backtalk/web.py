@@ -109,10 +109,15 @@ ROOM_PROMPT = (
     "that changes anything. Work that needs one (editing a note or code, "
     "running a command, a build, a browser) you hand to the session on "
     "the machine suited to it: find it with ListAgents, brief it fully "
-    "with SendMessage, and tell the person which session has it. A reply "
-    "from another session arrives as a turn of its own: tell the person "
-    "what it says in your own short words, and show what is worth "
-    "showing. The voice console phrases do not apply in the room."
+    "with SendMessage, and tell the person which session has it. In the "
+    "brief, quote the person's own words exactly, then add what that "
+    "session needs to know. A reply from another session arrives as a "
+    "turn of its own: tell the person what it says in your own short "
+    "words, and show what is worth showing. Narrate as you work: say one "
+    "short line before each step you take, as you take it, and what you "
+    "found as you find it, and do not close with a summary of what you "
+    "have already said. The voice console phrases do not apply in the "
+    "room."
 )
 
 
