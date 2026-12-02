@@ -131,6 +131,20 @@ class HowAudioAndNamesAreRead(unittest.TestCase):
         samples = np.array([0, 1000, -1000, 32767, -32768], dtype=np.int16)
         np.testing.assert_array_equal(room.speech_from_wav(room.wav_from_speech(room.SPEECH_RATE, samples)), samples)
 
+    def test_a_spoken_sentence_counts_as_voice_even_when_quiet(self):
+        spoken = room.speech_from_wav((Path(__file__).parent / "fixtures" / "spoken-sentence.wav").read_bytes())
+        self.assertGreater(room.seconds_of_voice(spoken), 1.0)
+        self.assertGreater(room.seconds_of_voice((spoken * 0.1).astype(np.int16)), 1.0)
+
+    def test_silence_a_click_and_a_hum_do_not_count_as_voice(self):
+        second = np.arange(room.SPEECH_RATE)
+        click = np.concatenate([np.zeros(8000), np.full(400, 20000), np.zeros(8000)]).astype(np.int16)
+        hum = (8000 * np.sin(2 * np.pi * 100 * np.concatenate([second, second]) / room.SPEECH_RATE)).astype(np.int16)
+        self.assertEqual(room.seconds_of_voice(np.zeros(2 * room.SPEECH_RATE, dtype=np.int16)), 0.0)
+        self.assertLess(room.seconds_of_voice(click), 0.3)
+        self.assertLess(room.seconds_of_voice(hum), 0.3)
+        self.assertEqual(room.seconds_of_voice(np.zeros(100, dtype=np.int16)), 0.0, "a clip shorter than one frame has no voice")
+
     def test_a_shared_name_loses_its_folders_and_odd_characters(self):
         self.assertEqual(room.safe_shared_name("../../etc/My Photo (1).JPG"), "My-Photo-1.jpg")
         self.assertEqual(room.safe_shared_name("C:\\Users\\erik\\scan.pdf"), "scan.pdf")

@@ -62,6 +62,7 @@ MOST_SHARED_BYTES = 25 * 1024 * 1024
 MOST_TEXT_BYTES = 64 * 1024
 ASK_TIMEOUT_S = 120
 HEARTBEAT_S = 15
+LEAST_VOICE_S = 0.3   # a clip with less voice than this is a noise, and starts no turn
 EVENTS_KEPT = 60
 FILES_KEPT = 200
 
@@ -317,7 +318,7 @@ async def talk(request: Request):
         return JSONResponse({"error": "That recording is too long."}, status_code=413)
     except ValueError as error:
         return JSONResponse({"error": str(error)}, status_code=400)
-    if samples.size < room.SPEECH_RATE // 4:
+    if room.seconds_of_voice(samples) < LEAST_VOICE_S:
         return JSONResponse({"heard": ""})
     ROOM.state("listening")
     heard = await asyncio.to_thread(ears.transcribe, samples)

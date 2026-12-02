@@ -18,8 +18,11 @@ import wave
 from pathlib import Path
 
 import numpy as np
+import webrtcvad
 
 SPEECH_RATE = 16000
+VOICE_FRAME_MS = 30               # the detector takes frames of 10, 20 or 30 ms
+VOICE_DETECTOR_STRICTNESS = 2     # 0 takes the most for a voice, 3 the least
 ROOM_HEADER = "x-backtalk-room"
 LOGIN_HEADER = "tailscale-user-login"
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -88,6 +91,20 @@ def speech_from_wav(data: bytes) -> np.ndarray:
         positions = np.linspace(0, samples.size - 1, num=max(wanted, 1))
         samples = np.interp(positions, np.arange(samples.size), samples).astype(np.int16)
     return samples
+
+
+def seconds_of_voice(samples: np.ndarray) -> float:
+    """How much of a clip at SPEECH_RATE a voice detector takes for a voice, in seconds.
+
+    The room drops a clip with too little voice before it reaches the speech
+    recogniser, which writes words such as "Thank you." for a noise or a silence.
+    """
+    detector = webrtcvad.Vad(VOICE_DETECTOR_STRICTNESS)
+    frame = SPEECH_RATE * VOICE_FRAME_MS // 1000
+    samples = np.asarray(samples, dtype=np.int16)
+    voiced = sum(detector.is_speech(samples[start:start + frame].tobytes(), SPEECH_RATE)
+                 for start in range(0, samples.size - frame + 1, frame))
+    return voiced * VOICE_FRAME_MS / 1000
 
 
 def wav_from_speech(rate: int, samples: np.ndarray) -> bytes:

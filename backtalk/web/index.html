@@ -45,6 +45,7 @@
   .line.person { color: var(--muted); }
   .line.person::before { content: "You: "; }
   .line.notice { color: var(--danger); }
+  .line.note { color: var(--muted); font-style: italic; }
 
   .ask { background: var(--raised); border: 1px solid var(--accent); border-radius: 10px; padding: 12px; margin: 0 0 12px; }
   .ask p { margin: 0 0 10px; }
@@ -69,7 +70,7 @@
     touch-action: none; user-select: none; -webkit-user-select: none;
   }
   #talk[data-held="true"] { background: var(--danger); border-color: var(--danger); color: #fff; }
-  #talk:disabled { opacity: 0.5; }
+  #talk[data-line="true"] { background: var(--ok); border-color: var(--ok); color: #08130c; }
 
   dialog { background: var(--ground); border: 0; padding: 0; max-width: 96vw; max-height: 96dvh; }
   dialog::backdrop { background: rgba(0, 0, 0, 0.85); }
@@ -102,6 +103,8 @@
 const ROOM_HEADERS = { "X-Backtalk-Room": "1" };
 const SPEECH_RATE = 16000;
 const RECONNECT_TRIES = 8;
+const TAP_MS = 350;              // a press shorter than this is a tap, which opens the line
+const LINE_QUIET_MS = 60000;     // an open line closes after this long with nobody speaking
 const STATE_WORDS = { idle: "Ready", listening: "Listening", thinking: "Thinking", speaking: "Speaking", lost: "Disconnected. Tap here to reconnect." };
 
 const byId = (id) => document.getElementById(id);
@@ -115,9 +118,12 @@ function element(tag, className, text) {
   return made;
 }
 
+let roomState = "idle", lineOpen = false;
+
 function setState(state) {
+  roomState = state;
   stateLine.dataset.state = state;
-  stateLine.textContent = STATE_WORDS[state] || state;
+  stateLine.textContent = state === "idle" && lineOpen ? "Line open" : STATE_WORDS[state] || state;
 }
 
 function addLine(kind, text) {
@@ -127,7 +133,8 @@ function addLine(kind, text) {
 }
 
 // ---- playing the agent's voice, one clip after another -------------------------------------
-let audioContext = null, playing = null, clipsWaiting = [];
+// voiceHeld is true from the moment the person starts speaking on an open line until the room has heard them or not.
+let audioContext = null, playing = null, clipsWaiting = [], voiceHeld = false, lastActivity = Date.now();
 
 function audioReady() {
   if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
@@ -136,24 +143,44 @@ function audioReady() {
 }
 
 async function playNext() {
-  if (playing || clipsWaiting.length === 0 || !audioContext) return;
+  if (voiceHeld || playing || clipsWaiting.length === 0 || !audioContext) return;
   const bytes = Uint8Array.from(atob(clipsWaiting.shift()), (c) => c.charCodeAt(0));
+  const taken = playing = { stop() {} };   // taken before the decode, so a second call cannot start a second clip
   try {
+    const buffer = await audioContext.decodeAudioData(bytes.buffer);
+    if (playing !== taken) return;         // the voice was stopped while the clip was decoding
     const source = audioContext.createBufferSource();
-    source.buffer = await audioContext.decodeAudioData(bytes.buffer);
+    source.buffer = buffer;
     source.connect(audioContext.destination);
-    source.onended = () => { playing = null; playNext(); };
+    source.onended = () => { playing = null; lastActivity = Date.now(); playNext(); };
     playing = source;
     source.start();
   } catch (error) {
-    playing = null;
+    if (playing === taken) playing = null;
     playNext();
   }
 }
 
-function stopVoice() {
-  clipsWaiting = [];
+function stopCurrentClip() {
   if (playing) { playing.onended = null; try { playing.stop(); } catch (error) { /* it had already ended */ } playing = null; }
+}
+function stopVoice() { clipsWaiting = []; voiceHeld = false; stopCurrentClip(); }
+function holdVoice() { voiceHeld = true; stopCurrentClip(); }
+function releaseVoice() { voiceHeld = false; playNext(); }
+
+function tone(pitches) {
+  const context = audioReady();
+  let at = context.currentTime;
+  for (const pitch of pitches) {
+    const oscillator = context.createOscillator(), gain = context.createGain();
+    oscillator.frequency.value = pitch;
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.exponentialRampToValueAtTime(0.08, at + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.14);
+    oscillator.connect(gain).connect(context.destination);
+    oscillator.start(at); oscillator.stop(at + 0.15);
+    at += 0.15;
+  }
 }
 
 // ---- the stage ---------------------------------------------------------------------------
@@ -205,6 +232,7 @@ function handle(event) {
   else if (event.type === "heard") addLine("person", event.text);
   else if (event.type === "say") {
     addLine("agent", event.text);
+    lastActivity = Date.now();
     if (event.audio && !event.replayed) { clipsWaiting.push(event.audio); playNext(); }
   }
   else if (event.type === "show") showOnStage(event);
@@ -266,21 +294,120 @@ byId("share").addEventListener("change", async (event) => {
   else addLine("notice", (await response.json().catch(() => ({}))).error || "The room could not take that file.");
 });
 
-// ---- hold to talk ------------------------------------------------------------------------
-let microphone = null, recorder = null, heldChunks = [], holding = false;
+// ---- the microphone ------------------------------------------------------------------------
+// This finds stretches of speech in a microphone's samples. It runs inside the audio thread (see microphoneReady),
+// and it is a plain class so that it can be tried in the page with made-up samples.
+class SpeechFinder {
+  static LEAST_LEVEL = 0.012;      // nothing quieter than this counts as speech, however quiet the room
+  static START_SECONDS = 0.12;     // this much loud sound in a row opens a stretch of speech
+  static END_QUIET_SECONDS = 0.9;  // this much quiet in a row closes it
+  static BEFORE_SECONDS = 0.4;     // this much sound from before the start is kept, so no first syllable is lost
+  static LEAST_VOICED_SECONDS = 0.25;
+  static MOST_SECONDS = 30;
 
-async function microphoneReady() {
-  if (microphone) return true;
+  constructor(sampleRate) {
+    this.sampleRate = sampleRate;
+    this.noiseFloor = 0.004;
+    this.forget();
+  }
+
+  forget() {
+    this.speaking = false;
+    this.blocks = []; this.heldSeconds = 0;
+    this.loudSeconds = 0; this.gapSeconds = 0; this.quietSeconds = 0; this.voicedSeconds = 0;
+  }
+
+  static joined(blocks) {
+    const samples = new Float32Array(blocks.reduce((total, block) => total + block.length, 0));
+    let at = 0;
+    for (const block of blocks) { samples.set(block, at); at += block.length; }
+    return samples;
+  }
+
+  // Takes the next block of samples and returns what happened in it: a start, a finished clip, or a dropped noise.
+  feed(block) {
+    const events = [], seconds = block.length / this.sampleRate;
+    let sum = 0;
+    for (let i = 0; i < block.length; i++) sum += block[i] * block[i];
+    const level = Math.sqrt(sum / block.length);
+    const loud = level > Math.max(SpeechFinder.LEAST_LEVEL, this.noiseFloor * 3.5);
+    this.blocks.push(block); this.heldSeconds += seconds;
+
+    if (!this.speaking) {
+      // The floor follows the room's own noise, quickly down and slowly up.
+      this.noiseFloor += (level - this.noiseFloor) * (level < this.noiseFloor ? 0.1 : 0.002);
+      if (loud) { this.loudSeconds += seconds; this.gapSeconds = 0; }
+      else { this.gapSeconds += seconds; if (this.gapSeconds > 0.08) this.loudSeconds = 0; }
+      while (this.heldSeconds > SpeechFinder.BEFORE_SECONDS && this.blocks.length > 1) {
+        this.heldSeconds -= this.blocks.shift().length / this.sampleRate;
+      }
+      if (this.loudSeconds >= SpeechFinder.START_SECONDS) {
+        this.speaking = true; this.voicedSeconds = this.loudSeconds; this.quietSeconds = 0;
+        events.push({ type: "start" });
+      }
+      return events;
+    }
+
+    if (loud) { this.quietSeconds = 0; this.voicedSeconds += seconds; } else this.quietSeconds += seconds;
+    const tooLong = this.heldSeconds >= SpeechFinder.MOST_SECONDS;
+    if (this.quietSeconds >= SpeechFinder.END_QUIET_SECONDS || tooLong) {
+      if (this.voicedSeconds >= SpeechFinder.LEAST_VOICED_SECONDS) events.push({ type: "clip", samples: SpeechFinder.joined(this.blocks) });
+      else events.push({ type: "dropped" });
+      // A sound that never went quiet is the room's noise now, so the floor rises to it.
+      if (tooLong) this.noiseFloor = level;
+      this.forget();
+    }
+    return events;
+  }
+}
+
+// The listener lives in the audio thread. Its mode is "off", "hold" (keep everything until the mode changes) or
+// "line" (find the speech itself). "drop" throws away what a hold has kept.
+const LISTENER_SOURCE = `
+class Listener extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.mode = "off"; this.held = []; this.finder = new SpeechFinder(sampleRate);
+    this.port.onmessage = (message) => {
+      if (message.data === "drop") { this.held = []; this.mode = "off"; return; }
+      if (this.mode === "hold" && message.data !== "hold" && this.held.length) {
+        this.port.postMessage({ type: "clip", held: true, samples: SpeechFinder.joined(this.held) });
+      }
+      this.held = [];
+      if (message.data === "line") this.finder.forget();
+      this.mode = message.data;
+    };
+  }
+  process(inputs) {
+    const channel = inputs[0][0];
+    if (!channel || this.mode === "off") return true;
+    if (this.mode === "hold") this.held.push(channel.slice(0));
+    else for (const event of this.finder.feed(channel.slice(0))) this.port.postMessage(event);
+    return true;
+  }
+}
+registerProcessor("listener", Listener);`;
+
+let listener = null, microphoneAsked = null;
+
+function microphoneReady() {
+  // One ask at a time: a tap and a hold can both want the microphone before the person has answered the browser.
+  if (!microphoneAsked) microphoneAsked = openMicrophone().then((ready) => { if (!ready) microphoneAsked = null; return ready; });
+  return microphoneAsked;
+}
+
+async function openMicrophone() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
     const context = audioReady();
-    const source = context.createMediaStreamSource(stream);
-    const collector = "class Collector extends AudioWorkletProcessor { process(inputs) { const channel = inputs[0][0]; if (channel) this.port.postMessage(channel.slice(0)); return true; } } registerProcessor('collector', Collector);";
-    await context.audioWorklet.addModule(URL.createObjectURL(new Blob([collector], { type: "application/javascript" })));
-    recorder = new AudioWorkletNode(context, "collector");
-    recorder.port.onmessage = (message) => { if (holding) heldChunks.push(message.data); };
-    source.connect(recorder);
-    microphone = stream;
+    const module = new Blob([SpeechFinder.toString(), LISTENER_SOURCE], { type: "application/javascript" });
+    await context.audioWorklet.addModule(URL.createObjectURL(module));
+    listener = new AudioWorkletNode(context, "listener");
+    listener.port.onmessage = (message) => heardFromMicrophone(message.data);
+    // The listener is joined to the output through a silent gain, so that the browser keeps running it.
+    const silent = context.createGain();
+    silent.gain.value = 0;
+    context.createMediaStreamSource(stream).connect(listener).connect(silent).connect(context.destination);
     return true;
   } catch (error) {
     addLine("notice", "The microphone is not available. Allow it for this page, or type instead.");
@@ -288,54 +415,148 @@ async function microphoneReady() {
   }
 }
 
-function wavOfHeldSpeech() {
-  const length = heldChunks.reduce((total, chunk) => total + chunk.length, 0);
-  const heard = new Float32Array(length);
-  let at = 0;
-  for (const chunk of heldChunks) { heard.set(chunk, at); at += chunk.length; }
-  // Resample to the rate the room's ears expect, by picking the nearest earlier sample.
-  const step = audioContext.sampleRate / SPEECH_RATE, count = Math.floor(length / step);
-  const view = new DataView(new ArrayBuffer(44 + count * 2));
-  const write = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
-  write(0, "RIFF"); view.setUint32(4, 36 + count * 2, true); write(8, "WAVEfmt ");
-  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-  view.setUint32(24, SPEECH_RATE, true); view.setUint32(28, SPEECH_RATE * 2, true);
-  view.setUint16(32, 2, true); view.setUint16(34, 16, true); write(36, "data"); view.setUint32(40, count * 2, true);
+function atSpeechRate(samples, rate) {
+  // Each output sample is the mean of the input samples it covers, which keeps high sounds from folding down.
+  const step = rate / SPEECH_RATE, count = Math.floor(samples.length / step), slower = new Float32Array(count);
   for (let i = 0; i < count; i++) {
-    const sample = Math.max(-1, Math.min(1, heard[Math.floor(i * step)]));
-    view.setInt16(44 + i * 2, sample * 32767, true);
+    const from = Math.floor(i * step), to = Math.max(from + 1, Math.floor((i + 1) * step));
+    let sum = 0;
+    for (let j = from; j < to; j++) sum += samples[j];
+    slower[i] = sum / (to - from);
   }
+  return slower;
+}
+
+function wavFile(samples, rate) {
+  const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const write = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+  write(0, "RIFF"); view.setUint32(4, 36 + samples.length * 2, true); write(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true); write(36, "data"); view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, samples[i])) * 32767, true);
   return view.buffer;
 }
 
-async function startHolding() {
-  if (holding) return;
+function heardFromMicrophone(event) {
+  if (event.type === "start") {
+    if (!lineOpen) return;
+    lastActivity = Date.now();
+    holdVoice();            // the agent stops talking the moment the person starts
+    stateLine.textContent = "Listening";
+  } else if (event.type === "dropped") {
+    releaseVoice(); setState(roomState);
+  } else if (event.type === "clip" && (event.held || lineOpen)) {
+    sendSpeech(event.samples, !event.held);
+  }
+}
+
+async function sendSpeech(samples, fromLine) {
+  lastActivity = Date.now();
+  waitingShares.textContent = "";
+  const wav = wavFile(atSpeechRate(samples, audioContext.sampleRate), SPEECH_RATE);
+  const response = await fetch("/api/talk", { method: "POST", headers: { ...ROOM_HEADERS, "Content-Type": "audio/wav" }, body: wav }).catch(() => null);
+  const answer = response ? await response.json().catch(() => ({})) : {};
+  lastActivity = Date.now();
+  if (response && response.ok && answer.heard) { stopVoice(); return; }   // the room has ended the old turn, so its unplayed speech goes
+  releaseVoice(); setState(roomState);
+  if (!response || !response.ok) addLine("notice", answer.error || "The room could not hear that.");
+  else if (!fromLine) addLine("notice", "I did not catch anything. Hold the button while you speak.");
+}
+
+// ---- hold to talk --------------------------------------------------------------------------
+let pressed = false, pressedAt = 0, holding = false, closingPress = false;
+
+function showTalkButton() {
+  talkButton.dataset.held = String(holding);
+  talkButton.dataset.line = String(lineOpen);
+  talkButton.textContent = holding ? "Listening… let go to send" : lineOpen ? "Line open · tap to close" : "Hold to talk · tap to open the line";
+}
+
+async function pressDown() {
+  if (pressed) return;
+  pressed = true;
+  if (lineOpen) { closingPress = true; return; }   // a press on an open line closes it
+  pressedAt = performance.now();
   audioReady(); stopVoice();
   fetch("/api/interrupt", { method: "POST", headers: ROOM_HEADERS });   // the agent stops talking the moment the button goes down
-  if (!(await microphoneReady())) return;
-  heldChunks = []; holding = true;
-  talkButton.dataset.held = "true"; talkButton.textContent = "Listening… let go to send";
+  if (!(await microphoneReady()) || !pressed) return;
+  holding = true;
+  listener.port.postMessage("hold");
+  showTalkButton();
 }
 
-async function stopHolding() {
-  if (!holding) return;
+async function pressUp() {
+  if (!pressed) return;
+  pressed = false;
+  if (closingPress) { closingPress = false; closeLine(); return; }
+  const tapped = performance.now() - pressedAt < TAP_MS;
+  if (tapped && holding) listener.port.postMessage("drop");
+  const wasHolding = holding;
   holding = false;
-  talkButton.dataset.held = "false"; talkButton.textContent = "Hold to talk";
-  if (heldChunks.length === 0) return;
-  waitingShares.textContent = "";
-  const response = await fetch("/api/talk", { method: "POST", headers: { ...ROOM_HEADERS, "Content-Type": "audio/wav" }, body: wavOfHeldSpeech() });
-  const answer = await response.json().catch(() => ({}));
-  if (!response.ok) addLine("notice", answer.error || "The room could not hear that.");
-  else if (!answer.heard) addLine("notice", "I did not catch anything. Hold the button while you speak.");
+  if (tapped) { await openLine(); return; }
+  if (wasHolding) listener.port.postMessage("off");   // the listener answers with the clip it kept
+  showTalkButton();
 }
 
-talkButton.addEventListener("pointerdown", (event) => { event.preventDefault(); talkButton.setPointerCapture(event.pointerId); startHolding(); });
-talkButton.addEventListener("pointerup", stopHolding);
-talkButton.addEventListener("pointercancel", stopHolding);
+talkButton.addEventListener("pointerdown", (event) => { event.preventDefault(); talkButton.setPointerCapture(event.pointerId); pressDown(); });
+talkButton.addEventListener("pointerup", pressUp);
+talkButton.addEventListener("pointercancel", pressUp);
 talkButton.addEventListener("contextmenu", (event) => event.preventDefault());
-document.addEventListener("keydown", (event) => { if (event.code === "Space" && !event.repeat && document.activeElement !== typed) { event.preventDefault(); startHolding(); } });
-document.addEventListener("keyup", (event) => { if (event.code === "Space" && document.activeElement !== typed) stopHolding(); });
+document.addEventListener("keydown", (event) => { if (event.code === "Space" && !event.repeat && document.activeElement !== typed) { event.preventDefault(); pressDown(); } });
+document.addEventListener("keyup", (event) => { if (event.code === "Space" && document.activeElement !== typed) pressUp(); });
 
+// ---- the open line -------------------------------------------------------------------------
+// With the line open the page listens by itself, sends each thing the person says when they pause, and closes the
+// line after LINE_QUIET_MS with nobody speaking. It is made for headphones: through speakers the page hears the agent.
+async function openLine() {
+  audioReady();
+  if (!(await microphoneReady())) { showTalkButton(); return; }
+  headsetButtonReady();
+  lineOpen = true;
+  lastActivity = Date.now();
+  tone([660, 880]);
+  setTimeout(() => { if (lineOpen) listener.port.postMessage("line"); }, 350);   // after the tone, so the page does not hear it
+  showTalkButton(); setState(roomState);
+}
+
+function closeLine(becauseQuiet) {
+  if (!lineOpen) return;
+  lineOpen = false;
+  listener.port.postMessage("off");
+  releaseVoice();
+  tone([880, 660]);
+  if (becauseQuiet) addLine("note", "The line closed after a quiet minute.");
+  showTalkButton(); setState(roomState);
+}
+
+setInterval(() => {
+  if (!lineOpen) return;
+  if (roomState !== "idle" || playing || clipsWaiting.length > 0) lastActivity = Date.now();
+  else if (Date.now() - lastActivity > LINE_QUIET_MS) closeLine(true);
+}, 1000);
+
+// A headset's play or pause button opens and closes the line. The browser sends that button only to a page that is
+// playing sound through an audio element, so a loop too quiet to hear plays from the first time the line is opened.
+let quietLoop = null;
+
+function headsetButtonReady() {
+  if (quietLoop || !("mediaSession" in navigator)) return;
+  const nearSilence = new Float32Array(8000 * 10).map((_, i) => (i % 2 ? 1 : -1) / 32767);
+  quietLoop = new Audio(URL.createObjectURL(new Blob([wavFile(nearSilence, 8000)], { type: "audio/wav" })));
+  quietLoop.loop = true;
+  quietLoop.play().catch(() => {});
+  navigator.mediaSession.metadata = new MediaMetadata({ title: "The room", artist: "Press to open or close the line" });
+  for (const button of ["play", "pause"]) {
+    navigator.mediaSession.setActionHandler(button, () => {
+      if (lineOpen) closeLine(); else openLine();
+      quietLoop.play().catch(() => {});
+      navigator.mediaSession.playbackState = "playing";
+    });
+  }
+}
+
+showTalkButton();
 listen();
 </script>
 </body>
