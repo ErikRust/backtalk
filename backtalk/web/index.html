@@ -144,10 +144,12 @@ function audioReady() {
 
 async function playNext() {
   if (voiceHeld || playing || clipsWaiting.length === 0 || !audioContext) return;
-  const bytes = Uint8Array.from(atob(clipsWaiting.shift()), (c) => c.charCodeAt(0));
+  const clip = clipsWaiting.shift();
+  const bytes = Uint8Array.from(atob(clip.audio), (c) => c.charCodeAt(0));
   const taken = playing = { stop() {} };   // taken before the decode, so a second call cannot start a second clip
   try {
     const buffer = await audioContext.decodeAudioData(bytes.buffer);
+    addLine("agent", clip.text);           // the words land as their voice starts
     if (playing !== taken) return;         // the voice was stopped while the clip was decoding
     const source = audioContext.createBufferSource();
     source.buffer = buffer;
@@ -156,6 +158,7 @@ async function playNext() {
     playing = source;
     source.start();
   } catch (error) {
+    addLine("agent", clip.text);
     if (playing === taken) playing = null;
     playNext();
   }
@@ -164,7 +167,12 @@ async function playNext() {
 function stopCurrentClip() {
   if (playing) { playing.onended = null; try { playing.stop(); } catch (error) { /* it had already ended */ } playing = null; }
 }
-function stopVoice() { clipsWaiting = []; voiceHeld = false; stopCurrentClip(); }
+function stopVoice() {
+  // What was not yet spoken is still written down, so the conversation on the page stays whole.
+  for (const clip of clipsWaiting) addLine("agent", clip.text);
+  clipsWaiting = []; voiceHeld = false;
+  stopCurrentClip();
+}
 function holdVoice() { voiceHeld = true; stopCurrentClip(); }
 function releaseVoice() { voiceHeld = false; playNext(); }
 
@@ -231,9 +239,11 @@ function handle(event) {
   if (event.type === "state") setState(event.state);
   else if (event.type === "heard") addLine("person", event.text);
   else if (event.type === "say") {
-    addLine("agent", event.text);
     lastActivity = Date.now();
-    if (event.audio && !event.replayed) { clipsWaiting.push(event.audio); playNext(); }
+    // A line with a voice waits for its turn to be spoken and lands with it; a line with none lands at once.
+    const voiceCanPlay = audioContext && audioContext.state === "running";
+    if (event.audio && !event.replayed && voiceCanPlay) { clipsWaiting.push({ audio: event.audio, text: event.text }); playNext(); }
+    else addLine("agent", event.text);
   }
   else if (event.type === "show") showOnStage(event);
   else if (event.type === "ask") showAsk(event);
