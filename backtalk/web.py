@@ -17,21 +17,27 @@ protocol:
   POST /api/say         {"text": ...}, typed in place of spoken
   POST /api/share       a file's bytes, its name in X-Filename; it goes with the next turn
   POST /api/interrupt   stop the agent talking
-  POST /api/permission  {"id": ..., "allow": true or false}, the answer to an ask
   GET  /api/file/TOKEN  an image the stage shows
+  GET  /pair?key=KEY    pair this device, once, through a link from the room's own terminal
 
-The ears, the brain and the mouth are backtalk's own, unchanged: speech goes
-through ears.transcribe, the conversation is a WarmBrain, and every spoken
-sentence is rendered by mouth.synth_stream. The room adds two tools the agent
-calls to put things on the stage.
+The ears and the mouth are backtalk's own, unchanged: speech goes through
+ears.transcribe, and every spoken sentence is rendered by mouth.synth_stream.
+The conversation is a WarmBrain that the room reads continuously, so a reply
+from another session is spoken when it arrives.
 
-The agent has real tools, so the room's door is the whole defence. By default
-the server opens no TCP port: it listens on the Unix socket room.sock, in a
-folder only this user may enter, and another device reaches it through
-`tailscale serve unix:<that socket>`, which gives it HTTPS and names the
-visitor. `python -m backtalk.web --local` listens on 127.0.0.1:room_port
-instead, for trying the room on this machine; every user of the machine can
-reach that port. room.py decides who may come in at each door.
+The room's agent talks, reads, shows and hands work to other sessions. It is
+given no tool that changes anything (room.ROOM_TOOLS is all it has), so the
+page never asks the person to approve an action, and text that misleads the
+agent cannot make it act here.
+
+Who may come in is decided twice. The door: by default the server opens no
+TCP port and listens on the Unix socket room.sock, in a folder only this user
+may enter; another device reaches it through `tailscale serve unix:<socket>`,
+which gives it HTTPS and names the visitor. `python -m backtalk.web --local`
+listens on 127.0.0.1:room_port instead, for trying the room on this machine.
+The device: at either door a request must come from a device paired once
+through a link printed by `python -m backtalk.web pair`. room.py holds both
+decisions.
 """
 import asyncio
 import base64
@@ -39,6 +45,7 @@ import contextlib
 import json
 import os
 import secrets
+import stat
 import sys
 import time
 from datetime import datetime
@@ -51,14 +58,13 @@ from claude_agent_sdk import (PermissionResultAllow, PermissionResultDeny,
                               create_sdk_mcp_server, tool)
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import (FileResponse, JSONResponse, Response,
-                                 StreamingResponse)
+from starlette.responses import (FileResponse, JSONResponse, PlainTextResponse,
+                                 RedirectResponse, Response, StreamingResponse)
 from starlette.routing import Route
 
 from backtalk import ears, mouth, room
 from backtalk.brain import WarmBrain
 from backtalk.config import CFG
-from backtalk.permission_words import human_what
 from backtalk.vlog import log
 
 PAGE = Path(__file__).resolve().parent / "web" / "index.html"
@@ -78,7 +84,11 @@ MOST_SPEECH_BYTES = 10 * 1024 * 1024
 MOST_SHARED_BYTES = 25 * 1024 * 1024
 MOST_TEXT_BYTES = 64 * 1024
 MOST_SHARED_WAITING = 20   # shared files not yet handed to the agent; past this a share is refused
-ASK_TIMEOUT_S = 120
+ECHO_WAIT_S = 45         # how long the session has to show it took an utterance before the page is told it did not
+SESSION_RESTARTS = 3     # how many times a session that stopped is started again before the room gives up
+DEVICES_KEPT = 20        # paired devices remembered; the oldest is forgotten past this
+DEVICE_DAYS = 365        # how long a device stays paired
+NOT_PAIRED = "this device is not paired with the room"
 HEARTBEAT_S = 15
 LEAST_VOICE_S = 0.3   # a clip with less voice than this is a noise, and starts no turn
 EVENTS_KEPT = 60
@@ -94,9 +104,15 @@ ROOM_PROMPT = (
     "conversation, and hears you through it. Use the show tool to put an "
     "image file or a web link on the stage, and the draw tool to put a "
     "diagram on it as SVG; say a few words about what you put there. A "
-    "file the person shares arrives as a path: look at it with Read. The "
-    "voice console phrases do not apply in the room. Permission asks are "
-    "answered with the Allow and Deny buttons on the page, never by voice."
+    "file the person shares arrives as a path: look at it with Read. In "
+    "the room you can read, search, show and talk, and you have no tool "
+    "that changes anything. Work that needs one (editing a note or code, "
+    "running a command, a build, a browser) you hand to the session on "
+    "the machine suited to it: find it with ListAgents, brief it fully "
+    "with SendMessage, and tell the person which session has it. A reply "
+    "from another session arrives as a turn of its own: tell the person "
+    "what it says in your own short words, and show what is worth "
+    "showing. The voice console phrases do not apply in the room."
 )
 
 
@@ -119,24 +135,37 @@ def tool_answer(text: str, failed: bool = False) -> dict:
 
 
 class Room:
-    """One conversation, its listeners, its stage and its pending asks."""
+    """One conversation, its listeners and its stage."""
 
     def __init__(self):
         self.listeners: set[asyncio.Queue] = set()
         self.recent: list[dict] = []          # replayed to a client that joins late
         self.files: dict[str, tuple] = {}     # token -> (path or bytes, media type)
-        self.asks: dict[str, asyncio.Future] = {}
         self.shared_waiting: list[str] = []   # shared files not yet handed to the agent
-        self.turn: asyncio.Task | None = None
         self.turn_lock = asyncio.Lock()
+        self.tasks: set[asyncio.Task] = set()
+        self.forget_turn()
+        self.busy = False                     # the session is in a turn, whoever started it
+        self.muted = False                    # the turn in progress was interrupted, so the rest of it is not spoken
+        self.awaiting_echo: str | None = None   # what the person said last, until the session shows it has taken it
         self.brain = WarmBrain(
-            can_use_tool=self.permission_gate,
+            can_use_tool=self.tool_gate,
             resume_id=CFG.get("room_resume_id") or None,
             extra_prompt=ROOM_PROMPT,
             extra_options={
+                # The agent is given these tools and no others: no shell, no file writing, none of the person's connectors.
+                "tools": list(room.ROOM_TOOLS),
+                "strict_mcp_config": True,
                 "mcp_servers": {"room": create_sdk_mcp_server(name="room", tools=self.stage_tools())},
                 "allowed_tools": ["mcp__room__show", "mcp__room__draw"],
+                # The session echoes each utterance as it takes it, which is how the room knows whose turn a reply is.
+                "extra_args": {"replay-user-messages": None},
             })
+
+    def forget_turn(self):
+        self.sentences = room.Sentences()
+        self.unsaid_pair: list[str] = []
+        self.spoke_this_turn = False
 
     # ---- events ---------------------------------------------------------------------------
 
@@ -150,15 +179,18 @@ class Room:
             try:
                 listener.put_nowait(event)
             except asyncio.QueueFull:
-                # A page that stopped reading must not grow the room's memory; dropping it ends its stream.
+                # A page that stopped reading must not grow the room's memory: it is dropped, and what it held is let go.
                 self.listeners.discard(listener)
+                while not listener.empty():
+                    listener.get_nowait()
 
     def state(self, word: str):
         self.tell({"type": "state", "state": word}, keep=False)
 
     # ---- the stage ------------------------------------------------------------------------
 
-    def show_folders(self) -> list[str]:
+    def open_folders(self) -> list[str]:
+        """The folders the room's agent may read from and show from."""
         return [CFG["agent_dir"], *CFG["extra_dirs"], CFG["room_dir"], *CFG["room_show_dirs"]]
 
     def put_on_stage(self, content, media_type: str, caption: str, by: str):
@@ -177,7 +209,7 @@ class Room:
             if room.is_web_link(target):
                 self.tell({"type": "show", "kind": "link", "href": target, "caption": caption or target, "by": "agent"})
                 return tool_answer("The link is on the stage.")
-            path = room.showable_file(target, self.show_folders(), CFG["room_hidden_dirs"])
+            path = room.showable_file(target, self.open_folders(), CFG["room_hidden_dirs"])
             if path is None:
                 return tool_answer("That cannot be shown: it is not an image inside a folder the room may show from.", failed=True)
             self.put_on_stage(path, room.IMAGE_TYPES[path.suffix.lower()], caption or path.name, "agent")
@@ -194,38 +226,21 @@ class Room:
 
         return [show, draw]
 
-    # ---- permission -----------------------------------------------------------------------
+    # ---- what the agent may do ------------------------------------------------------------
 
-    async def permission_gate(self, tool_name, tool_input, context):
-        """Ask the person on the page, in plain words, and wait for Allow or Deny. No answer means no."""
-        ask_id = secrets.token_hex(6)
-        answer = asyncio.get_running_loop().create_future()
-        what = human_what(tool_name, tool_input, context)
-        ask = {"type": "ask", "id": ask_id, "what": what, "detail": room.literal_ask(tool_name, tool_input)}
-        # The ask is held with its answer, so a page that reconnects while it is open is shown it again.
-        self.asks[ask_id] = (answer, ask)
-        log(f"[room] asking: {what}")
-        self.tell(ask, keep=False)
-        try:
-            # The spoken line is inside the try, so a turn cancelled while it is spoken still closes its ask.
-            await self.speak(f"I want to {what}. Allow or deny on the page.")
-            allowed, reason = await asyncio.wait_for(answer, ASK_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            allowed, reason = False, "No answer on the page within the timeout; the action was not approved."
-        finally:
-            self.asks.pop(ask_id, None)
-            self.tell({"type": "ask_done", "id": ask_id}, keep=False)
-        log(f"[room] {'allowed' if allowed else 'denied'}: {what}")
-        if allowed:
+    async def tool_gate(self, tool_name, tool_input, context):
+        """Rule on a tool the session asks leave for. Nobody is asked: room.tool_refusal decides, and the rest is refused."""
+        reason = room.tool_refusal(tool_name, tool_input, self.open_folders(), CFG["room_hidden_dirs"])
+        if reason is None:
             return PermissionResultAllow(behavior="allow")
+        log(f"[room] the agent was refused {tool_name}")
         return PermissionResultDeny(behavior="deny", message=reason, interrupt=False)
 
-    def deny_open_asks(self, reason: str):
-        for answer, _ in self.asks.values():
-            if not answer.done():
-                answer.set_result((False, reason))
-
     # ---- speaking -------------------------------------------------------------------------
+
+    def silenced(self) -> bool:
+        """Whether what the session says now belongs to a turn the person has already talked over."""
+        return self.muted or self.awaiting_echo is not None
 
     async def speak(self, text: str):
         """Render one stretch of speech and send its words and its audio to the page."""
@@ -245,74 +260,216 @@ class Room:
         except Exception as error:   # the words still reach the page when the voice fails
             log(f"[room] the voice failed ({str(error)[:80]})")
             audio = ""
+        if self.silenced():
+            return   # the person spoke while this was being rendered
         self.tell({"type": "say", "text": words, "audio": audio})
 
-    # ---- turns ----------------------------------------------------------------------------
+    async def speak_sentences(self, whole: list[str], end_of_stretch: bool = False):
+        """Speak sentences as they complete: the first alone for a fast start, the rest in pairs, which the voice reads better."""
+        for sentence in whole:
+            if not self.spoke_this_turn:
+                self.spoke_this_turn = True
+                self.state("speaking")
+                await self.speak(sentence)
+            else:
+                self.unsaid_pair.append(sentence)
+                if len(self.unsaid_pair) >= 2:
+                    pair, self.unsaid_pair = self.unsaid_pair, []
+                    await self.speak(" ".join(pair))
+        if end_of_stretch and self.unsaid_pair:
+            pair, self.unsaid_pair = self.unsaid_pair, []
+            await self.speak(" ".join(pair))
+
+    # ---- the session ----------------------------------------------------------------------
+
+    async def hear_session(self):
+        """Read everything the session says, for as long as it lives, and speak it.
+
+        There is one reader for the whole session, because a turn is not always the answer to what the person just
+        said: a message from another session starts a turn of its own, and its reply is spoken when it arrives.
+        """
+        async for message in self.brain.messages():
+            kind = type(message).__name__
+            if kind == "UserMessage":
+                if self.awaiting_echo is not None and room.utterance_text(getattr(message, "content", "")) == self.awaiting_echo:
+                    # The session has taken what the person said, so what it says from here is the answer to it.
+                    self.awaiting_echo, self.muted = None, False
+                    self.forget_turn()
+            elif kind == "StreamEvent":
+                await self.session_streamed(getattr(message, "event", {}) or {})
+            elif kind == "ResultMessage":
+                if not self.silenced():
+                    await self.speak_sentences(self.sentences.rest(), end_of_stretch=True)
+                self.forget_turn()
+                self.busy, self.muted = False, False
+                self.tell({"type": "turn_end"}, keep=False)
+                self.state("idle" if self.awaiting_echo is None else "thinking")
+
+    async def session_streamed(self, event: dict):
+        if not self.busy:
+            self.busy = True
+            self.state("thinking")
+        if self.silenced():
+            return
+        delta = event.get("delta") or {}
+        if event.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
+            await self.speak_sentences(self.sentences.add(delta.get("text", "")))
+        elif event.get("type") == "content_block_stop":
+            # The end of a stretch of speech, such as the line before a tool is used, is spoken now and not held back.
+            await self.speak_sentences(self.sentences.rest(), end_of_stretch=True)
+
+    async def keep_hearing(self):
+        """Run the reader, and start the session again when it stops, SESSION_RESTARTS times at most."""
+        for restart in range(SESSION_RESTARTS + 1):
+            try:
+                await self.hear_session()
+                log("[room] the session's stream ended")
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log(f"[room] the session's reader failed ({str(error)[:200]})")
+            if restart == SESSION_RESTARTS:
+                break
+            self.tell({"type": "error", "text": "The room's session stopped. It is starting again, without what was said before."}, keep=False)
+            await asyncio.sleep(2 * (restart + 1))
+            with contextlib.suppress(Exception):
+                await self.brain.stop()
+            try:
+                await self.brain.start()
+            except Exception as error:
+                log(f"[room] the session did not start again ({str(error)[:200]})")
+            self.busy, self.muted, self.awaiting_echo = False, False, None
+            self.forget_turn()
+            self.state("idle")
+        self.tell({"type": "error", "text": "The room's session has stopped for good. Restart the room on its machine."})
+        self.state("lost")
+
+    async def interrupt_session(self):
+        """Stop the turn in progress, if there is one, and leave the rest of it unspoken."""
+        if not self.busy:
+            return
+        self.muted = True
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self.brain.interrupt(), 5)
 
     async def start_turn(self, text: str):
-        """Begin a turn with what the person said, ending any turn still running."""
+        """Hand the session what the person said, ending any turn still running."""
         async with self.turn_lock:
-            await self.stop_turn("The person said something new, so the turn was interrupted.")
+            await self.interrupt_session()
             if self.shared_waiting:
                 paths = "\n".join(self.shared_waiting)
                 text = f"{text}\n\n[The person shared these files with you through the room. Look at each with Read.]\n{paths}"
                 self.shared_waiting = []
-            self.turn = asyncio.create_task(self.run_turn(text))
+            self.awaiting_echo = text.strip()
+            self.state("thinking")
+            await self.brain.send(text)
+            overdue = asyncio.create_task(self.echo_overdue(self.awaiting_echo))
+            self.tasks.add(overdue)
+            overdue.add_done_callback(self.tasks.discard)
 
-    async def stop_turn(self, reason: str):
-        self.deny_open_asks(reason)
-        if self.turn and not self.turn.done():
-            self.turn.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self.turn
-        self.turn = None
-
-    async def run_turn(self, text: str):
-        self.state("thinking")
-        try:
-            await self.brain.reset_turn()
-            first, waiting = True, []
-            # The first sentence goes alone for a fast start; the rest go in pairs, which the voice reads better.
-            async for sentence in self.brain.ask_stream(text):
-                if first:
-                    self.state("speaking")
-                    await self.speak(sentence)
-                    first = False
-                else:
-                    waiting.append(sentence)
-                    if len(waiting) >= 2:
-                        await self.speak(" ".join(waiting))
-                        waiting = []
-            if waiting:
-                await self.speak(" ".join(waiting))
-        except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                await self.brain.interrupt()
-            raise
-        except Exception as error:
-            log(f"[room] the turn failed ({str(error)[:200]})")
-            self.tell({"type": "error", "text": "The turn failed. Say it again in a moment."}, keep=False)
-        finally:
-            self.tell({"type": "turn_end"}, keep=False)
+    async def echo_overdue(self, said: str):
+        """Say so on the page when the session never shows that it took what the person said."""
+        await asyncio.sleep(ECHO_WAIT_S)
+        if self.awaiting_echo == said:
+            self.awaiting_echo = None
+            log("[room] the session never took an utterance")
+            self.tell({"type": "error", "text": "The room's session did not take that. Say it again."}, keep=False)
             self.state("idle")
 
 
 ROOM: Room | None = None
+DEVICE_HASHES: list[str] = []   # what the room keeps of each paired device's token; filled by load_devices()
+
+
+# ---- paired devices ---------------------------------------------------------------------------
+
+def private_room_dir() -> Path:
+    """The room's own folder, made if need be, and open to this user only."""
+    folder = Path(CFG["room_dir"])
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    return folder
+
+
+def write_private(path: Path, value):
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        json.dump(value, out)
+
+
+def read_stored(path: Path, otherwise):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return otherwise
+
+
+def load_devices():
+    DEVICE_HASHES[:] = [str(held) for held in read_stored(private_room_dir() / "devices.json", [])][-DEVICES_KEPT:]
+
+
+def open_pairing() -> str:
+    """Open a pairing link, replacing any link still open, and return its key. Only the key's hash is stored."""
+    key = secrets.token_urlsafe(24)
+    write_private(private_room_dir() / "pairing.json",
+                  {"hash": room.secret_hash(key), "expires": time.time() + room.PAIRING_MINUTES * 60})
+    return key
+
+
+def pairing_links(key: str) -> list[str]:
+    """The addresses that pair a device: the local one, and one for each name the room is reached by through Tailscale."""
+    return [f"http://127.0.0.1:{CFG['room_port']}/pair?key={key}  (local mode, on this machine)",
+            *(f"https://{host}/pair?key={key}" for host in CFG["room_hosts"])]
+
+
+# ---- the door ---------------------------------------------------------------------------------
+
+def refusal(request: Request, needs_room_header: bool = True, needs_pairing: bool = True) -> str | None:
+    """Why a request is refused, or None: the door's own checks first, then whether the device is paired."""
+    headers = {name.lower(): value for name, value in request.headers.items()}
+    reason = room.refusal_of_request(headers, CFG["room_port"], CFG["room_hosts"], CFG["room_allowed_logins"],
+                                     needs_room_header, LOCAL_DOOR)
+    if reason is None and needs_pairing and not room.is_paired(headers.get("cookie", ""), DEVICE_HASHES):
+        reason = NOT_PAIRED
+    if reason is not None:
+        log(f"[room] refused {request.method} {request.url.path}: {reason}")
+    return reason
 
 
 def refused(request: Request, needs_room_header: bool = True) -> Response | None:
-    reason = room.refusal_of_request(
-        {name.lower(): value for name, value in request.headers.items()}, CFG["room_port"],
-        CFG["room_hosts"], CFG["room_allowed_logins"], needs_room_header, LOCAL_DOOR)
-    if reason is None:
-        return None
-    log(f"[room] refused {request.method} {request.url.path}: {reason}")
-    return JSONResponse({"error": reason}, status_code=403)
+    reason = refusal(request, needs_room_header)
+    return None if reason is None else JSONResponse({"error": reason}, status_code=403)
 
 
 async def page(request: Request):
-    return refused(request, needs_room_header=False) or FileResponse(PAGE, headers=PAGE_HEADERS)
+    reason = refusal(request, needs_room_header=False)
+    if reason is None:
+        return FileResponse(PAGE, headers=PAGE_HEADERS)
+    how = " On the machine that runs the room, run `python -m backtalk.web pair` and open the link it prints." if reason == NOT_PAIRED else ""
+    return PlainTextResponse(f"The room did not let this in: {reason}.{how}", status_code=403, headers=PAGE_HEADERS)
 
+
+async def pair(request: Request):
+    """Pair this device through a one-time link: give it a token in a cookie, and keep the token's hash."""
+    reason = refusal(request, needs_room_header=False, needs_pairing=False)
+    stored = private_room_dir() / "pairing.json"
+    reason = reason or room.pairing_refusal(request.query_params.get("key", ""), read_stored(stored, None), time.time())
+    if reason is not None:
+        return PlainTextResponse(f"This device was not paired: {reason}.", status_code=403, headers=PAGE_HEADERS)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(stored)   # the link pairs one device, once
+    token = secrets.token_urlsafe(32)
+    DEVICE_HASHES.append(room.secret_hash(token))
+    del DEVICE_HASHES[:-DEVICES_KEPT]
+    write_private(private_room_dir() / "devices.json", DEVICE_HASHES)
+    log(f"[room] a device was paired; {len(DEVICE_HASHES)} paired in all")
+    paired = RedirectResponse("/", status_code=303, headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
+    # The page's script cannot read the cookie, and another site's page cannot send it with a request of its own.
+    paired.set_cookie(room.DEVICE_COOKIE, token, max_age=DEVICE_DAYS * 86400, httponly=True, samesite="lax",
+                      secure=not LOCAL_DOOR)
+    return paired
+
+
+# ---- the room's protocol ----------------------------------------------------------------------
 
 async def events(request: Request):
     if (no := refused(request)) is not None:
@@ -320,7 +477,7 @@ async def events(request: Request):
     listener: asyncio.Queue = asyncio.Queue(maxsize=LISTENER_EVENTS_KEPT)
 
     async def lines():
-        for event in [*ROOM.recent, *(ask for _, ask in ROOM.asks.values())]:
+        for event in list(ROOM.recent):
             yield json.dumps(event) + "\n"
         ROOM.listeners.add(listener)
         try:
@@ -350,10 +507,8 @@ async def talk(request: Request):
         return JSONResponse({"error": str(error)}, status_code=400)
     if room.seconds_of_voice(samples) < LEAST_VOICE_S:
         return JSONResponse({"heard": ""})
-    ROOM.state("listening")
     heard = await asyncio.to_thread(ears.transcribe, samples)
     if not heard:
-        ROOM.state("idle")
         return JSONResponse({"heard": ""})
     ROOM.tell({"type": "heard", "text": heard})
     await ROOM.start_turn(heard)
@@ -390,10 +545,9 @@ async def share(request: Request):
     except TooLarge:
         return JSONResponse({"error": "That file is too large for the room."}, status_code=413)
     # What the person shares is theirs alone: the folders and the file are readable by this user only.
-    folder = Path(CFG["room_dir"]) / datetime.now().strftime("%Y-%m-%d")
-    for made in (folder.parent, folder):
-        made.mkdir(parents=True, exist_ok=True)
-        made.chmod(0o700)
+    folder = private_room_dir() / datetime.now().strftime("%Y-%m-%d")
+    folder.mkdir(exist_ok=True)
+    folder.chmod(0o700)
     saved = folder / f"{datetime.now().strftime('%H%M%S')}-{secrets.token_hex(8)}-{name}"
     with open(os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
         out.write(content)
@@ -410,23 +564,8 @@ async def interrupt(request: Request):
     if (no := refused(request)) is not None:
         return no
     async with ROOM.turn_lock:
-        await ROOM.stop_turn("The person interrupted, so the turn was cancelled.")
+        await ROOM.interrupt_session()
     return JSONResponse({"stopped": True})
-
-
-async def permission(request: Request):
-    if (no := refused(request)) is not None:
-        return no
-    try:
-        answer = json.loads(await body_up_to(request, MOST_TEXT_BYTES))
-        ask_id, allow = str(answer["id"]), answer["allow"] is True
-    except (TooLarge, ValueError, KeyError, TypeError):
-        return JSONResponse({"error": "That answer could not be read."}, status_code=400)
-    waiting = ROOM.asks.get(ask_id, (None, None))[0]
-    if waiting is None or waiting.done():
-        return JSONResponse({"error": "That ask is no longer open."}, status_code=404)
-    waiting.set_result((allow, "Allowed on the page." if allow else "Denied on the page by the person."))
-    return JSONResponse({"answered": True})
 
 
 async def shown_file(request: Request):
@@ -438,7 +577,7 @@ async def shown_file(request: Request):
     content, media_type = held
     if isinstance(content, Path):
         # The file is checked again as it is served, since a folder may have become hidden or the path a symlink since.
-        content = room.showable_file(str(content), ROOM.show_folders(), CFG["room_hidden_dirs"])
+        content = room.showable_file(str(content), ROOM.open_folders(), CFG["room_hidden_dirs"])
         if content is None:
             return Response(status_code=404)
     # The sandbox keeps an SVG opened by its own address from running anything as the room's page.
@@ -452,24 +591,30 @@ async def shown_file(request: Request):
 @contextlib.asynccontextmanager
 async def lifespan(app):
     global ROOM
+    load_devices()
     ROOM = Room()
     started = time.time()
     await ROOM.brain.start()
+    hearing = asyncio.create_task(ROOM.keep_hearing())
     await asyncio.to_thread(mouth.warm)
     log(f"[room] ready in {time.time() - started:.1f} s on {door_address()}")
+    if not DEVICE_HASHES:
+        log(f"[room] no device is paired yet. Open one of these within {room.PAIRING_MINUTES} minutes:")
+        for link in pairing_links(open_pairing()):
+            log(f"[room]   {link}")
     yield
-    await ROOM.stop_turn("The room is closing.")
+    hearing.cancel()
     await ROOM.brain.stop()
 
 
 app = Starlette(lifespan=lifespan, routes=[
     Route("/", page),
+    Route("/pair", pair),
     Route("/api/events", events),
     Route("/api/talk", talk, methods=["POST"]),
     Route("/api/say", say, methods=["POST"]),
     Route("/api/share", share, methods=["POST"]),
     Route("/api/interrupt", interrupt, methods=["POST"]),
-    Route("/api/permission", permission, methods=["POST"]),
     Route("/api/file/{token}", shown_file),
 ])
 
@@ -487,14 +632,23 @@ def door_address() -> str:
 
 def main():
     global LOCAL_DOOR
+    if "pair" in sys.argv[1:]:
+        print(f"Open one of these on the device to pair, within {room.PAIRING_MINUTES} minutes. It pairs one device, once.")
+        for link in pairing_links(open_pairing()):
+            print(f"  {link}")
+        return
     LOCAL_DOOR = "--local" in sys.argv[1:]
     if LOCAL_DOOR:
-        log(f"[room] local mode: every user of this machine can reach the room on {door_address()}")
+        log(f"[room] local mode: every user of this machine can reach the door on {door_address()}; "
+            "only a paired device gets through it")
         uvicorn.run(app, host="127.0.0.1", port=int(CFG["room_port"]), log_level="warning")
         return
     socket = door_socket()
     # uvicorn leaves the socket open to every user, so the folder it sits in is what keeps them out.
     socket.parent.mkdir(parents=True, exist_ok=True)
+    folder = os.lstat(socket.parent)
+    if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid():
+        sys.exit(f"The room will not listen in {socket.parent}: it is not a folder of this user's own.")
     socket.parent.chmod(0o700)
     with contextlib.suppress(FileNotFoundError):
         os.unlink(socket)   # a socket left by an earlier run would stop this one from listening

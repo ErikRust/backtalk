@@ -211,6 +211,19 @@ class WarmBrain:
         if self._client:
             await self._client.interrupt()
 
+    # A front end that reads the whole session itself (the room, web.py)
+    # uses these two in place of ask_stream. A turn is not always the
+    # answer to what was just asked: a message from another session
+    # starts a turn of its own, which ask_stream would hand to the next
+    # question as its answer.
+    async def send(self, utterance: str):
+        """Send an utterance and return at once; its reply arrives through messages()."""
+        await self._client.query(utterance)
+
+    def messages(self):
+        """Every message of the session as it arrives, whoever started the turn, for as long as the session lives."""
+        return self._client.receive_messages()
+
     async def reset_turn(self, timeout: float = 8.0):
         """Re-align the message pipe after an interrupted/failed turn.
 

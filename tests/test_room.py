@@ -1,6 +1,5 @@
-"""These prove the room's decisions: who may come in, which files may be shown, how an ask is worded, and how audio and names are read."""
+"""These prove the room's decisions: who may come in, which device is paired, what the agent may do, which files may be shown, and how audio and names are read."""
 import io
-import json
 import tempfile
 import unittest
 import wave
@@ -118,8 +117,100 @@ class WhoMayComeInByLocalPort(unittest.TestCase):
         self.assertIn("own page", self.local_refusal({"host": LOCAL_HOST}))
 
 
-class TheWordsOfAnAsk(unittest.TestCase):
-    """The page shows literal_ask on every ask; permission_words gives the short spoken form."""
+class WhichDeviceIsPaired(unittest.TestCase):
+    def setUp(self):
+        self.token = "the-token-this-phone-was-given"
+        self.hashes = [room.secret_hash("another device"), room.secret_hash(self.token)]
+
+    def test_a_device_holding_a_token_the_room_gave_is_paired(self):
+        self.assertTrue(room.is_paired(f"theme=dark; {room.DEVICE_COOKIE}={self.token}", self.hashes))
+
+    def test_a_device_with_no_token_or_another_token_is_not_paired(self):
+        self.assertFalse(room.is_paired("", self.hashes))
+        self.assertFalse(room.is_paired(None, self.hashes))
+        self.assertFalse(room.is_paired(f"{room.DEVICE_COOKIE}=", self.hashes))
+        self.assertFalse(room.is_paired(f"{room.DEVICE_COOKIE}=a-guess", self.hashes))
+        self.assertFalse(room.is_paired(f"other={self.token}", self.hashes), "the token under another cookie's name")
+        self.assertFalse(room.is_paired(f"{room.DEVICE_COOKIE}={self.token}", []), "no device is paired yet")
+
+    def test_the_stored_hash_itself_does_not_pair_a_device(self):
+        self.assertFalse(room.is_paired(f"{room.DEVICE_COOKIE}={self.hashes[1]}", self.hashes))
+
+    def test_a_pairing_link_pairs_only_with_its_key_and_only_in_time(self):
+        pairing = {"hash": room.secret_hash("the key"), "expires": 1000.0}
+        self.assertIsNone(room.pairing_refusal("the key", pairing, now=999.0))
+        self.assertIn("run out", room.pairing_refusal("the key", pairing, now=1000.5))
+        self.assertIn("wrong", room.pairing_refusal("a guess", pairing, now=999.0))
+        self.assertIn("wrong", room.pairing_refusal("", pairing, now=999.0))
+        self.assertIn("no pairing link", room.pairing_refusal("the key", None, now=999.0))
+        self.assertIsNotNone(room.pairing_refusal("the key", {"hash": room.secret_hash("the key")}, now=999.0),
+                             "a link with no end time has run out")
+
+
+class WhatTheAgentMayDo(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.vault, self.hidden, self.outside = self.folder / "vault", self.folder / "vault" / "hidden", self.folder / "outside"
+        for made in (self.hidden, self.outside):
+            made.mkdir(parents=True)
+
+    def refusal(self, tool_name, **tool_input):
+        return room.tool_refusal(tool_name, tool_input, [str(self.vault)], [str(self.hidden)])
+
+    def test_nothing_that_changes_anything_is_allowed(self):
+        for tool_name in ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "Agent", "Skill",
+                          "mcp__claude_ai_Gmail__send_message", "mcp__claude-in-chrome__navigate", "SomeToolNotYetMade"):
+            self.assertEqual(self.refusal(tool_name, command="ls", file_path=str(self.vault / "a.md")), room.HAND_OVER, tool_name)
+
+    def test_the_room_may_show_search_and_message(self):
+        for tool_name in ("mcp__room__show", "mcp__room__draw", "WebSearch", "ListAgents", "SendMessage"):
+            self.assertIsNone(self.refusal(tool_name), tool_name)
+
+    def test_reading_is_allowed_inside_the_rooms_folders(self):
+        self.assertIsNone(self.refusal("Read", file_path=str(self.vault / "note.md")))
+        self.assertIsNone(self.refusal("Grep", pattern="amplitude", path=str(self.vault)))
+        self.assertIsNone(self.refusal("Glob", pattern="**/*.md"), "a search with no path looks in the session's own folder")
+
+    def test_reading_is_refused_outside_them_and_inside_a_hidden_one(self):
+        self.assertIn("outside", self.refusal("Read", file_path=str(self.outside / "secret.txt")))
+        self.assertIn("outside", self.refusal("Read", file_path=str(self.vault / ".." / "outside" / "secret.txt")))
+        self.assertIn("outside", self.refusal("Read", file_path=str(self.hidden / "private.md")))
+        self.assertIn("outside", self.refusal("Grep", pattern="key", path="/etc"))
+        self.assertIn("outside", self.refusal("Glob", pattern="/etc/**/*.conf"))
+        self.assertIn("outside", self.refusal("Glob", pattern="~/.ssh/*"))
+
+    def test_a_symlink_out_of_the_rooms_folders_is_refused(self):
+        link = self.vault / "link.txt"
+        (self.outside / "secret.txt").write_text("secret")
+        link.symlink_to(self.outside / "secret.txt")
+        self.assertIn("outside", self.refusal("Read", file_path=str(link)))
+
+
+class SentencesForTheVoice(unittest.TestCase):
+    def test_text_that_streams_in_comes_back_a_sentence_at_a_time(self):
+        sentences = room.Sentences()
+        self.assertEqual(sentences.add("On it. Let me"), ["On it."])
+        self.assertEqual(sentences.add(" look"), [])
+        self.assertEqual(sentences.add(" at that! Right? Then"), ["Let me look at that!", "Right?"])
+        self.assertEqual(sentences.rest(), ["Then"])
+        self.assertEqual(sentences.rest(), [], "what was given back is not given back again")
+
+    def test_a_number_with_a_point_is_not_cut_in_two(self):
+        sentences = room.Sentences()
+        self.assertEqual(sentences.add("It is 2.5 mm wide. "), ["It is 2.5 mm wide."])
+
+    def test_the_words_of_an_echoed_utterance_are_read_from_text_or_from_blocks(self):
+        class Block:
+            def __init__(self, text):
+                self.text = text
+        self.assertEqual(room.utterance_text("  what is the time?  "), "what is the time?")
+        self.assertEqual(room.utterance_text([Block("what is "), Block("the time?")]), "what is the time?")
+        self.assertEqual(room.utterance_text([object()]), "", "a block with no text, such as a tool's result, has no words")
+        self.assertEqual(room.utterance_text(None), "")
+
+
+class TheWordsOfAnAskInTheTerminal(unittest.TestCase):
+    """The terminal voice loop still asks before it acts; permission_words gives it the words."""
 
     def setUp(self):
         self.saved_extra_dirs = permission_words.CFG.get("extra_dirs")
@@ -127,23 +218,6 @@ class TheWordsOfAnAsk(unittest.TestCase):
 
     def tearDown(self):
         permission_words.CFG["extra_dirs"] = self.saved_extra_dirs
-
-    def test_a_command_keeps_every_line(self):
-        self.assertEqual(room.literal_ask("Bash", {"command": "ls\nrm -r ~/work"}), "ls\nrm -r ~/work")
-
-    def test_a_path_is_shown_after_its_climbs_are_worked_out(self):
-        self.assertEqual(room.literal_ask("Write", {"file_path": "/home/erik/vault/../.ssh/authorized_keys",
-                                                    "content": "key"}), "/home/erik/.ssh/authorized_keys")
-        self.assertEqual(room.literal_ask("NotebookEdit", {"notebook_path": "/tmp/a/./b/../c.ipynb"}), "/tmp/a/c.ipynb")
-
-    def test_another_tool_shows_its_whole_input(self):
-        given = {"url": "https://example.com", "prompt": "send this\nto that"}
-        self.assertEqual(json.loads(room.literal_ask("mcp__mail__send", given)), given)
-
-    def test_a_long_ask_is_cut_and_says_so(self):
-        shown = room.literal_ask("Bash", {"command": "x" * 4500})
-        self.assertEqual(shown, "x" * 4000 + "\n… and 500 more characters")
-        self.assertEqual(room.literal_ask("Bash", {"command": "x" * 4000}), "x" * 4000, "nothing is cut at the limit")
 
     def test_a_command_with_a_newline_or_a_lone_ampersand_is_worded_as_chained(self):
         for command in ("ls\nrm -r ~/work", "sleep 1 & rm -r ~/work"):
@@ -223,6 +297,11 @@ class HowAudioAndNamesAreRead(unittest.TestCase):
                 room.speech_from_wav(wav(rate, [1, 2, 3]))
         for rate in (8000, 96000):
             self.assertGreater(room.speech_from_wav(wav(rate, np.zeros(rate // 10, dtype=np.int16))).size, 0, rate)
+
+    def test_a_clip_longer_than_a_minute_is_refused(self):
+        with self.assertRaises(ValueError):
+            room.speech_from_wav(wav(8000, np.zeros(8000 * 61, dtype=np.int16)))
+        self.assertEqual(room.speech_from_wav(wav(8000, np.zeros(8000 * 60, dtype=np.int16))).size, 60 * room.SPEECH_RATE)
 
     def test_speech_written_as_wav_reads_back_the_same(self):
         samples = np.array([0, 1000, -1000, 32767, -32768], dtype=np.int16)

@@ -40,6 +40,7 @@
   .card figcaption, .card .words { padding: 8px 12px; font-size: 0.9rem; color: var(--muted); }
   .card a { color: var(--accent); word-break: break-word; }
   .card .who { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; }
+  .card .site { font-family: ui-monospace, monospace; font-size: 0.8rem; }
 
   .line { margin: 0 0 12px; max-width: 60ch; }
   .line.person { color: var(--muted); }
@@ -47,10 +48,6 @@
   .line.notice { color: var(--danger); }
   .line.note { color: var(--muted); font-style: italic; }
 
-  .ask { background: var(--raised); border: 1px solid var(--accent); border-radius: 10px; padding: 12px; margin: 0 0 12px; }
-  .ask p { margin: 0 0 10px; }
-  .ask .detail { color: var(--muted); font-size: 0.9rem; word-break: break-word; white-space: pre-wrap; font-family: ui-monospace, monospace; }
-  .ask .choices { display: flex; gap: 8px; }
 
   button, .file-button {
     font: inherit; color: var(--ink); background: var(--raised);
@@ -206,7 +203,10 @@ function showOnStage(event) {
   if (event.kind === "link") {
     const link = element("a", null, event.caption || event.href);
     link.href = event.href; link.target = "_blank"; link.rel = "noopener noreferrer";
-    caption.append(link);
+    // The site's own name is shown under the caption, because the agent writes the caption and the site does not.
+    let site = "";
+    try { site = new URL(event.href).host; } catch (error) { site = "an address that cannot be read"; }
+    caption.append(link, element("div", "site", site));
   } else {
     caption.append(element("div", null, event.caption || ""));
   }
@@ -214,25 +214,6 @@ function showOnStage(event) {
   stage.prepend(card);
 }
 byId("zoom").addEventListener("click", () => byId("zoom").close());
-
-// ---- permission asks ---------------------------------------------------------------------
-function showAsk(event) {
-  const ask = element("div", "ask");
-  ask.id = "ask-" + event.id;
-  ask.append(element("p", null, "Permission: I want to " + event.what + "."));
-  ask.append(element("p", "detail", event.detail));
-  const choices = element("div", "choices");
-  const answer = (allow) => postJson("/api/permission", { id: event.id, allow: allow });
-  const allow = element("button", "allow", "Allow"), deny = element("button", null, "Deny");
-  allow.type = deny.type = "button";
-  allow.addEventListener("click", () => answer(true));
-  deny.addEventListener("click", () => answer(false));
-  choices.append(allow, deny);
-  ask.append(choices);
-  talkLog.append(ask);
-  ask.scrollIntoView({ block: "end" });
-  deny.focus();
-}
 
 // ---- the room's events -------------------------------------------------------------------
 function handle(event) {
@@ -246,8 +227,6 @@ function handle(event) {
     else addLine("agent", event.text);
   }
   else if (event.type === "show") showOnStage(event);
-  else if (event.type === "ask") showAsk(event);
-  else if (event.type === "ask_done") { const ask = byId("ask-" + event.id); if (ask) ask.remove(); }
   else if (event.type === "error") addLine("notice", event.text);
 }
 

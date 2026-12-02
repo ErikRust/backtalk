@@ -13,11 +13,12 @@ tests/test_room.py proves it with the standard library alone: who may
 come in, which files may be shown, how an ask is put in words, and how
 audio and names are read.
 """
+import hashlib
+import hmac
 import io
-import json
-import os
 import re
 import wave
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +27,16 @@ import webrtcvad
 SPEECH_RATE = 16000
 LEAST_CLIP_RATE = 8000            # a clip outside these rates is no recording a browser makes
 MOST_CLIP_RATE = 96000
-ASK_DETAIL_CHARACTERS = 4000      # past this an ask's literal form is cut, and the cut is said
+MOST_CLIP_SECONDS = 60            # a longer clip is refused before it is resampled
+DEVICE_COOKIE = "room_device"     # holds the token a paired device was given
+PAIRING_MINUTES = 10              # how long a pairing link stays open
+READING_TOOLS = ("Read", "Glob", "Grep")
+MESSAGING_TOOLS = ("ListAgents", "SendMessage")
+ROOM_TOOLS = (*READING_TOOLS, "WebSearch", *MESSAGING_TOOLS)   # every built-in tool the room's agent is given
+STAGE_TOOL_PREFIX = "mcp__room__"                               # the room's own show and draw tools
+HAND_OVER = ("The room has no tool that changes anything. Hand this to the session on the machine suited to it, "
+             "with SendMessage, and tell the person you have.")
+SENTENCE_END = re.compile(r"(?<=[.!?])\s")
 VOICE_FRAME_MS = 30               # the detector takes frames of 10, 20 or 30 ms
 VOICE_DETECTOR_STRICTNESS = 2     # 0 takes the most for a voice, 3 the least
 ROOM_HEADER = "x-backtalk-room"
@@ -92,25 +102,112 @@ def refusal_of_request(headers: dict, port: int, allowed_hosts, allowed_logins,
     return None
 
 
-def literal_ask(tool_name: str, tool_input) -> str:
-    """The whole of what an ask would let the agent do, for the page to show as text.
+def secret_hash(secret: str) -> str:
+    """What the room keeps of a pairing key or a device's token: its SHA-256, never the secret itself."""
+    return hashlib.sha256((secret or "").encode()).hexdigest()
 
-    The agent writes tool_input itself, so nothing is summarised here: a
-    command keeps its newlines, a path is shown after `~` and `..` are
-    worked out, and any other tool shows its whole input. Past
-    ASK_DETAIL_CHARACTERS the text is cut, and the cut is said on its own line.
+
+def cookie_value(cookie_header: str, name: str) -> str:
+    """One cookie's value out of a Cookie header, or "" when it is absent or the header cannot be read."""
+    try:
+        cookies = SimpleCookie(cookie_header or "")
+    except CookieError:
+        return ""
+    return cookies[name].value if name in cookies else ""
+
+
+def is_paired(cookie_header: str, device_hashes) -> bool:
+    """Whether a request comes from a device that was paired with the room.
+
+    The Tailscale login says who the visitor is, and not which program on
+    their device is asking: another user or a container on the same machine
+    can carry the same login. A paired device also holds a token the room
+    gave it once, through a link shown only in the room's own terminal.
     """
+    token = cookie_value(cookie_header, DEVICE_COOKIE)
+    if not token:
+        return False
+    held = secret_hash(token)
+    return any(hmac.compare_digest(held, known) for known in device_hashes or [])
+
+
+def pairing_refusal(key: str, pairing, now: float) -> str | None:
+    """Why a pairing link is refused, or None when it pairs. `pairing` is the open link as stored, or None."""
+    if not pairing:
+        return "no pairing link is open"
+    if now > float(pairing.get("expires", 0)):
+        return "the pairing link has run out"
+    if not key or not hmac.compare_digest(secret_hash(key), str(pairing.get("hash", ""))):
+        return "the pairing key is wrong"
+    return None
+
+
+def inside_any(target: str, folders) -> bool:
+    """Whether a path, once `~`, `..` and symlinks are worked out, lies inside one of the folders."""
+    try:
+        path = Path(target).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for folder in folders or []:
+        try:
+            if folder and path.is_relative_to(Path(folder).expanduser().resolve()):
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
+
+
+def tool_refusal(tool_name: str, tool_input, reading_dirs, hidden_dirs) -> str | None:
+    """Why the room's agent may not use a tool, or None when it may.
+
+    The room's agent talks, reads, shows and hands work to other sessions.
+    It has no tool that changes anything, so the page has nothing to ask
+    the person to approve, and a page or file that misleads the agent
+    cannot make it act. Reading stays inside the folders the room reads
+    from, and out of the hidden ones.
+    """
+    if tool_name in MESSAGING_TOOLS or tool_name == "WebSearch" or tool_name.startswith(STAGE_TOOL_PREFIX):
+        return None
+    if tool_name not in READING_TOOLS:
+        return HAND_OVER
     given = tool_input or {}
-    path = str(given.get("file_path") or given.get("notebook_path") or "")
-    if tool_name == "Bash":
-        text = str(given.get("command", ""))
-    elif tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit") and path:
-        text = os.path.normpath(os.path.expanduser(path))
-    else:
-        text = json.dumps(given, indent=1, sort_keys=True, default=str)
-    if len(text) > ASK_DETAIL_CHARACTERS:
-        text = f"{text[:ASK_DETAIL_CHARACTERS]}\n… and {len(text) - ASK_DETAIL_CHARACTERS} more characters"
-    return text
+    targets = [str(given[key]) for key in ("file_path", "path") if given.get(key)]
+    pattern = str(given.get("pattern") or "")
+    if tool_name == "Glob" and pattern.startswith(("/", "~")):
+        targets.append(re.split(r"[*?\[{]", pattern, maxsplit=1)[0])   # the fixed start of the pattern says where it looks
+    for target in targets:
+        if not inside_any(target, reading_dirs) or inside_any(target, hidden_dirs):
+            return "That is outside the folders the room reads from. Another session can look at it."
+    return None
+
+
+def utterance_text(content) -> str:
+    """The plain words of a message the session echoes back, whether it holds them as text or as blocks of text."""
+    if isinstance(content, str):
+        return content.strip()
+    return "".join(getattr(block, "text", "") or "" for block in content or []).strip()
+
+
+class Sentences:
+    """This collects text as it streams in and gives it back a whole sentence at a time, for the voice."""
+
+    def __init__(self):
+        self.unsaid = ""
+
+    def add(self, text: str) -> list[str]:
+        """Takes the next piece of text and returns the sentences it completed."""
+        self.unsaid += text or ""
+        whole = []
+        while (end := SENTENCE_END.search(self.unsaid)):
+            sentence, self.unsaid = self.unsaid[:end.end()].strip(), self.unsaid[end.end():]
+            if sentence:
+                whole.append(sentence)
+        return whole
+
+    def rest(self) -> list[str]:
+        """Returns what is left as a last sentence, at the end of a stretch of speech."""
+        left, self.unsaid = self.unsaid.strip(), ""
+        return [left] if left else []
 
 
 def speech_from_wav(data: bytes) -> np.ndarray:
@@ -134,6 +231,8 @@ def speech_from_wav(data: bytes) -> np.ndarray:
         raise ValueError(f"the clip is not a WAV file ({error})") from error
     if channels > 1:
         samples = samples[::channels]
+    if samples.size > MOST_CLIP_SECONDS * rate:
+        raise ValueError(f"the clip is longer than {MOST_CLIP_SECONDS} seconds")
     if rate != SPEECH_RATE and samples.size:
         wanted = int(round(samples.size * SPEECH_RATE / rate))
         positions = np.linspace(0, samples.size - 1, num=max(wanted, 1))
@@ -178,16 +277,9 @@ def showable_file(target: str, show_dirs, hidden_dirs) -> Path | None:
         return None
     if not path.is_file() or path.suffix.lower() not in IMAGE_TYPES:
         return None
-
-    def inside(folder) -> bool:
-        try:
-            return path.is_relative_to(Path(folder).expanduser().resolve())
-        except (OSError, RuntimeError, ValueError):
-            return False
-
-    if any(inside(folder) for folder in hidden_dirs or [] if folder):
+    if inside_any(str(path), hidden_dirs):
         return None
-    return path if any(inside(folder) for folder in show_dirs or [] if folder) else None
+    return path if inside_any(str(path), show_dirs) else None
 
 
 def is_web_link(target: str) -> bool:
