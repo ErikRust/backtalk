@@ -36,6 +36,7 @@ ROOM_TOOLS = (*READING_TOOLS, "WebSearch", *MESSAGING_TOOLS)   # every built-in 
 STAGE_TOOL_PREFIX = "mcp__room__"                               # the room's own show and draw tools
 HAND_OVER = ("The room has no tool that changes anything. Hand this to the session on the machine suited to it, "
              "with SendMessage, and tell the person you have.")
+OUTSIDE = "That is outside the folders the room reads from. Another session can look at it."
 SENTENCE_END = re.compile(r"(?<=[.!?])\s")
 VOICE_FRAME_MS = 30               # the detector takes frames of 10, 20 or 30 ms
 VOICE_DETECTOR_STRICTNESS = 2     # 0 takes the most for a voice, 3 the least
@@ -157,7 +158,7 @@ def inside_any(target: str, folders) -> bool:
     return False
 
 
-def tool_refusal(tool_name: str, tool_input, reading_dirs, hidden_dirs) -> str | None:
+def tool_refusal(tool_name: str, tool_input, reading_dirs, hidden_dirs, session_dir: str) -> str | None:
     """Why the room's agent may not use a tool, or None when it may.
 
     The room's agent talks, reads, shows and hands work to other sessions.
@@ -171,13 +172,54 @@ def tool_refusal(tool_name: str, tool_input, reading_dirs, hidden_dirs) -> str |
     if tool_name not in READING_TOOLS:
         return HAND_OVER
     given = tool_input or {}
-    targets = [str(given[key]) for key in ("file_path", "path") if given.get(key)]
+    if tool_name == "Read":
+        target = str(given.get("file_path") or "")
+        if target.startswith("/") and inside_any(target, reading_dirs) and not inside_any(target, hidden_dirs):
+            return None
+        return OUTSIDE
+    # A search looks through everything under its root, so the root must hold no hidden folder either.
     pattern = str(given.get("pattern") or "")
-    if tool_name == "Glob" and pattern.startswith(("/", "~")):
-        targets.append(re.split(r"[*?\[{]", pattern, maxsplit=1)[0])   # the fixed start of the pattern says where it looks
-    for target in targets:
-        if not inside_any(target, reading_dirs) or inside_any(target, hidden_dirs):
-            return "That is outside the folders the room reads from. Another session can look at it."
+    root = str(given.get("path") or session_dir)
+    if tool_name == "Glob":
+        if ".." in pattern or "{" in pattern:
+            return OUTSIDE   # a pattern that climbs or branches could list names outside its root
+        if pattern.startswith("/"):
+            root = re.split(r"[*?\[]", pattern, maxsplit=1)[0]   # the fixed start of the pattern says where it looks
+        elif pattern.startswith("~"):
+            return OUTSIDE
+    if not root.startswith("/") or not inside_any(root, reading_dirs) or inside_any(root, hidden_dirs):
+        return OUTSIDE
+    if any(inside_any(hidden, [root]) for hidden in hidden_dirs or [] if hidden):
+        return "That search would look inside a folder the room does not read. Search a folder beside it."
+    return None
+
+
+def deny_rules(hidden_dirs) -> list[str]:
+    """The permission rules that keep the session's own reading tools out of the hidden folders.
+
+    tool_refusal is asked only about calls the session wants leave for, and
+    it wants none for a read inside its own working folder. These rules are
+    handed to the session at its start, and it applies them to every read
+    and search itself.
+    """
+    rules = []
+    for folder in hidden_dirs or []:
+        if not folder:
+            continue
+        path = Path(folder).expanduser().resolve()
+        rules.extend(f"{tool}(/{path}/**)" for tool in READING_TOOLS)   # a leading // marks a path from the root
+    return rules
+
+
+def too_wide(open_dirs, home: str) -> str | None:
+    """The first of the room's folders that is the home folder or holds it, or None.
+
+    A home folder holds keys and logins, and the room's agent may read and
+    pass on whatever its folders hold, so the room does not start on one.
+    """
+    for folder in open_dirs or []:
+        if folder and inside_any(home, [folder]):
+            return str(folder)
     return None
 
 

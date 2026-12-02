@@ -84,7 +84,8 @@ MOST_SPEECH_BYTES = 10 * 1024 * 1024
 MOST_SHARED_BYTES = 25 * 1024 * 1024
 MOST_TEXT_BYTES = 64 * 1024
 MOST_SHARED_WAITING = 20   # shared files not yet handed to the agent; past this a share is refused
-ECHO_WAIT_S = 45         # how long the session has to show it took an utterance before the page is told it did not
+SEND_WAIT_S = 15         # how long handing the session an utterance may take
+ECHO_WAIT_S = 45        # how long the session has to show it took an utterance before the page is told it did not
 SESSION_RESTARTS = 3     # how many times a session that stopped is started again before the room gives up
 DEVICES_KEPT = 20        # paired devices remembered; the oldest is forgotten past this
 DEVICE_DAYS = 365        # how long a device stays paired
@@ -153,11 +154,18 @@ class Room:
         self.busy = False                     # the session is in a turn, whoever started it
         self.muted = False                    # the turn in progress was interrupted, so the rest of it is not spoken
         self.awaiting_echo: str | None = None   # what the person said last, until the session shows it has taken it
+        self.utterances = 0                   # how many things the person has said, which tells one wait for an echo from the next
+        self.restarts_left = SESSION_RESTARTS
         self.brain = WarmBrain(
             can_use_tool=self.tool_gate,
             resume_id=CFG.get("room_resume_id") or None,
             extra_prompt=ROOM_PROMPT,
+            # The room names its own mode: under the terminal loop's auto-approve setting the gate would never be asked.
+            permission_mode="ask",
             extra_options={
+                # The session itself is told to stay out of the hidden folders, since it does not ask the gate
+                # about every read inside its own working folder.
+                "settings": json.dumps({"permissions": {"deny": room.deny_rules(CFG["room_hidden_dirs"])}}),
                 # The agent is given these tools and no others: no shell, no file writing, none of the person's connectors.
                 "tools": list(room.ROOM_TOOLS),
                 "strict_mcp_config": True,
@@ -235,8 +243,12 @@ class Room:
 
     async def tool_gate(self, tool_name, tool_input, context):
         """Rule on a tool the session asks leave for. Nobody is asked: room.tool_refusal decides, and the rest is refused."""
-        reason = room.tool_refusal(tool_name, tool_input, self.open_folders(), CFG["room_hidden_dirs"])
+        reason = room.tool_refusal(tool_name, tool_input, self.open_folders(), CFG["room_hidden_dirs"], CFG["agent_dir"])
         if reason is None:
+            if tool_name == "SendMessage":
+                # What the agent sends to another session is put on the page in full, whatever the agent says of it.
+                given = tool_input or {}
+                self.tell({"type": "handed", "to": str(given.get("to", "")), "text": str(given.get("message", ""))})
             return PermissionResultAllow(behavior="allow")
         log(f"[room] the agent was refused {tool_name}")
         return PermissionResultDeny(behavior="deny", message=reason, interrupt=False)
@@ -307,6 +319,7 @@ class Room:
                     await self.speak_sentences(self.sentences.rest(), end_of_stretch=True)
                 self.forget_turn()
                 self.busy, self.muted = False, False
+                self.restarts_left = SESSION_RESTARTS   # a turn that ended shows the session is well again
                 self.tell({"type": "turn_end"}, keep=False)
                 self.state("idle" if self.awaiting_echo is None else "thinking")
 
@@ -324,8 +337,8 @@ class Room:
             await self.speak_sentences(self.sentences.rest(), end_of_stretch=True)
 
     async def keep_hearing(self):
-        """Run the reader, and start the session again when it stops, SESSION_RESTARTS times at most."""
-        for restart in range(SESSION_RESTARTS + 1):
+        """Run the reader, and start the session again when it stops, SESSION_RESTARTS times in a row at most."""
+        while True:
             try:
                 await self.hear_session()
                 log("[room] the session's stream ended")
@@ -333,10 +346,11 @@ class Room:
                 raise
             except Exception as error:
                 log(f"[room] the session's reader failed ({str(error)[:200]})")
-            if restart == SESSION_RESTARTS:
+            if self.restarts_left == 0:
                 break
+            self.restarts_left -= 1
             self.tell({"type": "error", "text": "The room's session stopped. It is starting again, without what was said before."}, keep=False)
-            await asyncio.sleep(2 * (restart + 1))
+            await asyncio.sleep(2 * (SESSION_RESTARTS - self.restarts_left))
             with contextlib.suppress(Exception):
                 await self.brain.stop()
             try:
@@ -366,16 +380,24 @@ class Room:
                 text = f"{text}\n\n[The person shared these files with you through the room. Look at each with Read.]\n{paths}"
                 self.shared_waiting = []
             self.awaiting_echo = text.strip()
+            self.utterances += 1
             self.state("thinking")
-            await self.brain.send(text)
-            overdue = asyncio.create_task(self.echo_overdue(self.awaiting_echo))
+            try:
+                await asyncio.wait_for(self.brain.send(text), SEND_WAIT_S)
+            except Exception as error:
+                log(f"[room] the session could not be sent an utterance ({str(error)[:120]})")
+                self.awaiting_echo = None
+                self.tell({"type": "error", "text": "The room's session did not take that. Say it again."}, keep=False)
+                self.state("idle")
+                return
+            overdue = asyncio.create_task(self.echo_overdue(self.utterances))
             self.tasks.add(overdue)
             overdue.add_done_callback(self.tasks.discard)
 
-    async def echo_overdue(self, said: str):
+    async def echo_overdue(self, utterance_number: int):
         """Say so on the page when the session never shows that it took what the person said."""
         await asyncio.sleep(ECHO_WAIT_S)
-        if self.awaiting_echo == said:
+        if self.awaiting_echo is not None and self.utterances == utterance_number:
             self.awaiting_echo = None
             log("[room] the session never took an utterance")
             self.tell({"type": "error", "text": "The room's session did not take that. Say it again."}, keep=False)
@@ -397,8 +419,16 @@ def private_room_dir() -> Path:
 
 
 def write_private(path: Path, value):
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+    """Write a small file only this user can read, whole or not at all, so a crash never leaves it half written."""
+    unfinished = path.with_name(path.name + ".unfinished")
+    with open(os.open(unfinished, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
         json.dump(value, out)
+    os.replace(unfinished, path)
+
+
+def devices_file() -> Path:
+    """Where this door's paired devices are kept. Each door has its own, so a device paired at one never opens the other."""
+    return private_room_dir() / ("devices-local.json" if LOCAL_DOOR else "devices.json")
 
 
 def read_stored(path: Path, otherwise):
@@ -409,7 +439,7 @@ def read_stored(path: Path, otherwise):
 
 
 def load_devices():
-    DEVICE_HASHES[:] = [str(held) for held in read_stored(private_room_dir() / "devices.json", [])][-DEVICES_KEPT:]
+    DEVICE_HASHES[:] = [str(held) for held in read_stored(devices_file(), [])][-DEVICES_KEPT:]
 
 
 def open_pairing() -> str:
@@ -420,10 +450,23 @@ def open_pairing() -> str:
     return key
 
 
-def pairing_links(key: str) -> list[str]:
-    """The addresses that pair a device: the local one, and one for each name the room is reached by through Tailscale."""
-    return [f"http://127.0.0.1:{CFG['room_port']}/pair?key={key}  (local mode, on this machine)",
-            *(f"https://{host}/pair?key={key}" for host in CFG["room_hosts"])]
+def pairing_links(key: str, local_door: bool) -> list[str]:
+    """The addresses that pair a device at one door: the local port, or each name the room is reached by through Tailscale.
+
+    A link to a door the room is not listening at is never given: on the local port another user's program could
+    be the one that answers, and it would be handed the key.
+    """
+    if local_door:
+        return [f"http://127.0.0.1:{CFG['room_port']}/pair?key={key}"]
+    return [f"https://{host}/pair?key={key}" for host in CFG["room_hosts"]]
+
+
+def show_pairing_links(local_door: bool):
+    """Open a pairing link and print it to the terminal only. It is a secret while it lasts, so it never goes to the log file."""
+    links = pairing_links(open_pairing(), local_door)
+    print(f"Open this on the device to pair, within {room.PAIRING_MINUTES} minutes. It pairs one device, once.", flush=True)
+    for link in links or ["(no address: add the room's Tailscale name to room_hosts in backtalk.json)"]:
+        print(f"  {link}", flush=True)
 
 
 # ---- the door ---------------------------------------------------------------------------------
@@ -436,7 +479,7 @@ def refusal(request: Request, needs_room_header: bool = True, needs_pairing: boo
     if reason is None and needs_pairing and not room.is_paired(headers.get("cookie", ""), DEVICE_HASHES):
         reason = NOT_PAIRED
     if reason is not None:
-        log(f"[room] refused {request.method} {request.url.path}: {reason}")
+        log(f"[room] refused {request.method} {request.url.path[:80]!r}: {reason}")   # the path is quoted, so it cannot forge a log line
     return reason
 
 
@@ -455,17 +498,21 @@ async def page(request: Request):
 
 async def pair(request: Request):
     """Pair this device through a one-time link: give it a token in a cookie, and keep the token's hash."""
+    if request.method != "GET":
+        return Response(status_code=405)   # a link preview that only asks for the headers must not use the link up
     reason = refusal(request, needs_room_header=False, needs_pairing=False)
     stored = private_room_dir() / "pairing.json"
     reason = reason or room.pairing_refusal(request.query_params.get("key", ""), read_stored(stored, None), time.time())
     if reason is not None:
-        return PlainTextResponse(f"This device was not paired: {reason}.", status_code=403, headers=PAGE_HEADERS)
+        log(f"[room] a pairing was refused: {reason}")
+        # The visitor is not told why, so a stranger at the door learns nothing about whether a link is open.
+        return PlainTextResponse("This device was not paired.", status_code=403, headers=PAGE_HEADERS)
     with contextlib.suppress(FileNotFoundError):
         os.unlink(stored)   # the link pairs one device, once
     token = secrets.token_urlsafe(32)
     DEVICE_HASHES.append(room.secret_hash(token))
     del DEVICE_HASHES[:-DEVICES_KEPT]
-    write_private(private_room_dir() / "devices.json", DEVICE_HASHES)
+    write_private(devices_file(), DEVICE_HASHES)
     log(f"[room] a device was paired; {len(DEVICE_HASHES)} paired in all")
     paired = RedirectResponse("/", status_code=303, headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
     # The page's script cannot read the cookie, and another site's page cannot send it with a request of its own.
@@ -604,9 +651,8 @@ async def lifespan(app):
     await asyncio.to_thread(mouth.warm)
     log(f"[room] ready in {time.time() - started:.1f} s on {door_address()}")
     if not DEVICE_HASHES:
-        log(f"[room] no device is paired yet. Open one of these within {room.PAIRING_MINUTES} minutes:")
-        for link in pairing_links(open_pairing()):
-            log(f"[room]   {link}")
+        log("[room] no device is paired yet")
+        show_pairing_links(LOCAL_DOOR)
     yield
     hearing.cancel()
     await ROOM.brain.stop()
@@ -637,12 +683,14 @@ def door_address() -> str:
 
 def main():
     global LOCAL_DOOR
-    if "pair" in sys.argv[1:]:
-        print(f"Open one of these on the device to pair, within {room.PAIRING_MINUTES} minutes. It pairs one device, once.")
-        for link in pairing_links(open_pairing()):
-            print(f"  {link}")
-        return
     LOCAL_DOOR = "--local" in sys.argv[1:]
+    if "pair" in sys.argv[1:]:
+        show_pairing_links(LOCAL_DOOR)   # `pair --local` gives the link for a room that was started with --local
+        return
+    home_folder = room.too_wide([CFG["agent_dir"], *CFG["extra_dirs"], CFG["room_dir"], *CFG["room_show_dirs"]], str(Path.home()))
+    if home_folder is not None:
+        sys.exit(f"The room will not start on {home_folder}: it is the home folder or holds it, and the room's agent may "
+                 "read and pass on whatever its folders hold. Point agent_dir at the folder the agent works in.")
     if LOCAL_DOOR:
         log(f"[room] local mode: every user of this machine can reach the door on {door_address()}; "
             "only a paired device gets through it")

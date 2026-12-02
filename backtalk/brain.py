@@ -52,7 +52,11 @@ SESSION_FILE = os.path.join(CFG["signals_dir"], ".backtalk_session")
 class WarmBrain:
     def __init__(self, model: str | None = None, can_use_tool=None,
                  resume_id: str | None = None, extra_prompt: str = "",
-                 extra_options: dict | None = None):
+                 extra_options: dict | None = None,
+                 permission_mode: str | None = None):
+        # The room names its own permission mode, so that the terminal
+        # loop's setting (which may be auto-approve) never reaches it.
+        self._permission_mode = permission_mode
         # A front end other than the terminal loop (the room, web.py)
         # adds its own instructions after DISCIPLINE and its own SDK
         # options, such as in-process tools. Both are empty for main.py.
@@ -81,7 +85,7 @@ class WarmBrain:
         self._dirty = False
 
     async def start(self):
-        mode = CFG["permission_mode"]
+        mode = self._permission_mode or CFG["permission_mode"]
         if mode == "default":
             mode = "ask"     # legacy alias, see config.py
         # backtalk's "ask" = the SDK's "default" mode with gated calls

@@ -40,7 +40,8 @@
   .card figcaption, .card .words { padding: 8px 12px; font-size: 0.9rem; color: var(--muted); }
   .card a { color: var(--accent); word-break: break-word; }
   .card .who { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; }
-  .card .site { font-family: ui-monospace, monospace; font-size: 0.8rem; }
+  .card .site { font-family: ui-monospace, monospace; font-size: 0.8rem; word-break: break-all; }
+  .line.handed { color: var(--muted); border-left: 2px solid var(--accent); padding-left: 10px; white-space: pre-wrap; }
 
   .line { margin: 0 0 12px; max-width: 60ch; }
   .line.person { color: var(--muted); }
@@ -203,10 +204,8 @@ function showOnStage(event) {
   if (event.kind === "link") {
     const link = element("a", null, event.caption || event.href);
     link.href = event.href; link.target = "_blank"; link.rel = "noopener noreferrer";
-    // The site's own name is shown under the caption, because the agent writes the caption and the site does not.
-    let site = "";
-    try { site = new URL(event.href).host; } catch (error) { site = "an address that cannot be read"; }
-    caption.append(link, element("div", "site", site));
+    // The whole address is shown under the caption, because the agent writes the caption, and an address can carry more than its site's name.
+    caption.append(link, element("div", "site", event.href));
   } else {
     caption.append(element("div", null, event.caption || ""));
   }
@@ -227,6 +226,7 @@ function handle(event) {
     else addLine("agent", event.text);
   }
   else if (event.type === "show") showOnStage(event);
+  else if (event.type === "handed") addLine("handed", "Sent to " + event.to + ":\n" + event.text);   // in full, whatever the agent says of it
   else if (event.type === "error") addLine("notice", event.text);
 }
 

@@ -154,8 +154,11 @@ class WhatTheAgentMayDo(unittest.TestCase):
         for made in (self.hidden, self.outside):
             made.mkdir(parents=True)
 
+        self.notes = self.vault / "notes"
+        self.notes.mkdir()
+
     def refusal(self, tool_name, **tool_input):
-        return room.tool_refusal(tool_name, tool_input, [str(self.vault)], [str(self.hidden)])
+        return room.tool_refusal(tool_name, tool_input, [str(self.vault)], [str(self.hidden)], session_dir=str(self.vault))
 
     def test_nothing_that_changes_anything_is_allowed(self):
         for tool_name in ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "Agent", "Skill",
@@ -168,8 +171,36 @@ class WhatTheAgentMayDo(unittest.TestCase):
 
     def test_reading_is_allowed_inside_the_rooms_folders(self):
         self.assertIsNone(self.refusal("Read", file_path=str(self.vault / "note.md")))
-        self.assertIsNone(self.refusal("Grep", pattern="amplitude", path=str(self.vault)))
-        self.assertIsNone(self.refusal("Glob", pattern="**/*.md"), "a search with no path looks in the session's own folder")
+        self.assertIsNone(self.refusal("Grep", pattern="amplitude", path=str(self.notes)))
+        self.assertIsNone(self.refusal("Glob", pattern="*.md", path=str(self.notes)))
+        self.assertIsNone(self.refusal("Glob", pattern=f"{self.notes}/**/*.md"))
+
+    def test_a_search_whose_root_holds_a_hidden_folder_is_refused(self):
+        self.assertIn("does not read", self.refusal("Grep", pattern=".", path=str(self.vault)))
+        self.assertIn("does not read", self.refusal("Grep", pattern="."), "a search with no path looks through the session's whole folder")
+        self.assertIn("does not read", self.refusal("Glob", pattern="**/*.md"))
+        self.assertIn("does not read", self.refusal("Glob", pattern=f"{self.vault}/**"))
+
+    def test_a_path_that_is_not_from_the_root_or_a_pattern_that_climbs_is_refused(self):
+        self.assertIn("outside", self.refusal("Read", file_path="notes/a.md"), "a relative path is read against a folder the room cannot see")
+        self.assertIn("outside", self.refusal("Read"))
+        self.assertIn("outside", self.refusal("Grep", pattern="key", path="notes"))
+        self.assertIn("outside", self.refusal("Glob", pattern=f"{self.notes}/../../outside/*"))
+        self.assertIn("outside", self.refusal("Glob", pattern=f"{self.notes}/{{../hidden,x}}/*"))
+
+    def test_the_session_is_told_to_stay_out_of_each_hidden_folder(self):
+        hidden = self.hidden.resolve()
+        self.assertEqual(room.deny_rules([str(self.hidden), ""]),
+                         [f"Read(/{hidden}/**)", f"Glob(/{hidden}/**)", f"Grep(/{hidden}/**)"])
+        self.assertEqual(room.deny_rules([]), [])
+
+    def test_the_room_does_not_open_on_a_home_folder(self):
+        home = self.folder / "home" / "erik"
+        (home / "vault").mkdir(parents=True)
+        self.assertIsNone(room.too_wide([str(home / "vault"), str(self.outside)], str(home)))
+        self.assertEqual(room.too_wide([str(home / "vault"), str(home)], str(home)), str(home))
+        self.assertEqual(room.too_wide([str(home.parent)], str(home)), str(home.parent), "a folder that holds the home folder")
+        self.assertEqual(room.too_wide(["~"], str(Path.home())), "~")
 
     def test_reading_is_refused_outside_them_and_inside_a_hidden_one(self):
         self.assertIn("outside", self.refusal("Read", file_path=str(self.outside / "secret.txt")))
