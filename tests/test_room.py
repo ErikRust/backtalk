@@ -333,6 +333,7 @@ class HowAudioAndNamesAreRead(unittest.TestCase):
     def test_speech_loses_what_a_voice_cannot_say(self):
         self.assertEqual(room.words_for_speech("Run `pio  run`  now, **please**."), "Run pio run now, please.")
         self.assertEqual(room.words_for_speech("  ``  "), "")
+        self.assertEqual(room.words_for_speech("See SITE_PILOT_FIRMWARE.md."), "See SITE PILOT FIRMWARE.md.")
 
 
 if __name__ == "__main__":

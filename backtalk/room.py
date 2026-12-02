@@ -299,5 +299,5 @@ def safe_shared_name(name: str) -> str | None:
 
 def words_for_speech(text: str) -> str:
     """A sentence with what a voice cannot say taken out: code ticks, tag brackets and markdown marks."""
-    cleaned = re.sub(r"[`*_#]|<<|>>", "", text or "")
+    cleaned = re.sub(r"[`*#]|<<|>>", "", text or "").replace("_", " ")   # a name such as SITE_PILOT keeps its words apart
     return re.sub(r"\s+", " ", cleaned).strip()
