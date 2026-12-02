@@ -21,9 +21,11 @@ They live in their own module so that the terminal voice loop (main.py)
 and the room (web.py) word an ask the same way. main.py cannot be imported
 on a machine with no display, because it loads the keyboard listener.
 """
+import os
+
 from backtalk.config import CFG
 
-CHAIN_MARKS = ("&&", "||", ";", "|", "$(", "`", "\n")
+CHAIN_MARKS = ("&&", "||", ";", "|", "&", "$(", "`", "\n")
 
 
 def human_what(tool, tool_input, ctx):
@@ -37,16 +39,20 @@ def human_what(tool, tool_input, ctx):
         path = str(d.get("file_path") or d.get("notebook_path")
                    or "a file").replace("\\", "/")
         name = path.rsplit("/", 1)[-1]
-        in_vault = any(h and path.startswith(str(h).rstrip("/") + "/")
+        # The path is worked out first, so a `..` cannot climb out of the vault and still be called a note in it.
+        settled = os.path.normpath(os.path.expanduser(path))
+        in_vault = any(h and settled.startswith(str(h).rstrip("/") + "/")
                        for h in (CFG.get("extra_dirs") or []))
         verb = "edit" if "Edit" in tool else "create or change"
         if in_vault and name.endswith(".md"):
             return f"{verb} a note in your vault called {name[:-3]}"
         return f"{verb} a file called {name}"
     if tool == "Bash":
-        cmd = " ".join(str(d.get("command", "")).split())
+        # Chaining is looked for before the whitespace is collapsed, which would hide a newline.
+        raw = str(d.get("command", ""))
+        cmd = " ".join(raw.split())
         first = (cmd.split() or ["a"])[0].rsplit("/", 1)[-1]
-        chained = any(m in cmd for m in CHAIN_MARKS)
+        chained = any(m in raw for m in CHAIN_MARKS)
         return (f"run a {first} command in the terminal"
                 + (", with several chained parts" if chained else ""))
     if tool == "WebFetch":
@@ -65,9 +71,10 @@ def full_detail(tool, tool_input, ctx):
     understatement)."""
     d = tool_input or {}
     if tool == "Bash":
-        cmd = " ".join(str(d.get("command", "")).split())
-        chained = any(m in cmd for m in CHAIN_MARKS)
-        line = ("a chained command: " if chained else
+        raw = str(d.get("command", ""))
+        cmd = " ".join(raw.split())
+        chained = any(m in raw for m in CHAIN_MARKS)
+        line =("a chained command: " if chained else
                 "run a command: ") + cmd[:90]
         if len(cmd) > 90:
             line += (f", and {len(cmd) - 90} more characters. "

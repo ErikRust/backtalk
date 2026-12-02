@@ -25,9 +25,13 @@ through ears.transcribe, the conversation is a WarmBrain, and every spoken
 sentence is rendered by mouth.synth_stream. The room adds two tools the agent
 calls to put things on the stage.
 
-The server listens on 127.0.0.1 only. Another device reaches it through
-`tailscale serve`, which gives it HTTPS and names the visitor; room.py decides
-who may come in.
+The agent has real tools, so the room's door is the whole defence. By default
+the server opens no TCP port: it listens on the Unix socket room.sock, in a
+folder only this user may enter, and another device reaches it through
+`tailscale serve unix:<that socket>`, which gives it HTTPS and names the
+visitor. `python -m backtalk.web --local` listens on 127.0.0.1:room_port
+instead, for trying the room on this machine; every user of the machine can
+reach that port. room.py decides who may come in at each door.
 """
 import asyncio
 import base64
@@ -35,6 +39,7 @@ import contextlib
 import json
 import os
 import secrets
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -53,18 +58,36 @@ from starlette.routing import Route
 from backtalk import ears, mouth, room
 from backtalk.brain import WarmBrain
 from backtalk.config import CFG
-from backtalk.permission_words import full_detail, human_what
+from backtalk.permission_words import human_what
 from backtalk.vlog import log
 
 PAGE = Path(__file__).resolve().parent / "web" / "index.html"
+# The page has one inline script and one inline style block, builds its audio worklet and its quiet
+# loop from blob addresses, and fetches only its own origin, so nothing else is let in or let frame it.
+PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src 'self'; "
+        "media-src blob:; connect-src 'self'; worker-src blob:; frame-ancestors 'none'; base-uri 'none'; "
+        "form-action 'none'"),
+}
 MOST_SPEECH_BYTES = 10 * 1024 * 1024
 MOST_SHARED_BYTES = 25 * 1024 * 1024
 MOST_TEXT_BYTES = 64 * 1024
+MOST_SHARED_WAITING = 20   # shared files not yet handed to the agent; past this a share is refused
 ASK_TIMEOUT_S = 120
 HEARTBEAT_S = 15
 LEAST_VOICE_S = 0.3   # a clip with less voice than this is a noise, and starts no turn
 EVENTS_KEPT = 60
 FILES_KEPT = 200
+LISTENER_EVENTS_KEPT = 200   # a listener this far behind is dropped, and its page reconnects by itself
+
+# Which door the room was started with: False is the Unix socket for tailscale serve, True is 127.0.0.1.
+# main() sets it from the --local flag, and every request is checked against it.
+LOCAL_DOOR = False
 
 ROOM_PROMPT = (
     " THE ROOM: the person is on a page with a stage beside the "
@@ -124,7 +147,11 @@ class Room:
             self.recent.append({**event, "audio": "", "replayed": True} if "audio" in event else {**event, "replayed": True})
             del self.recent[:-EVENTS_KEPT]
         for listener in list(self.listeners):
-            listener.put_nowait(event)
+            try:
+                listener.put_nowait(event)
+            except asyncio.QueueFull:
+                # A page that stopped reading must not grow the room's memory; dropping it ends its stream.
+                self.listeners.discard(listener)
 
     def state(self, word: str):
         self.tell({"type": "state", "state": word}, keep=False)
@@ -174,13 +201,14 @@ class Room:
         ask_id = secrets.token_hex(6)
         answer = asyncio.get_running_loop().create_future()
         what = human_what(tool_name, tool_input, context)
-        ask = {"type": "ask", "id": ask_id, "what": what, "detail": full_detail(tool_name, tool_input, context)}
+        ask = {"type": "ask", "id": ask_id, "what": what, "detail": room.literal_ask(tool_name, tool_input)}
         # The ask is held with its answer, so a page that reconnects while it is open is shown it again.
         self.asks[ask_id] = (answer, ask)
         log(f"[room] asking: {what}")
         self.tell(ask, keep=False)
-        await self.speak(f"I want to {what}. Allow or deny on the page.")
         try:
+            # The spoken line is inside the try, so a turn cancelled while it is spoken still closes its ask.
+            await self.speak(f"I want to {what}. Allow or deny on the page.")
             allowed, reason = await asyncio.wait_for(answer, ASK_TIMEOUT_S)
         except asyncio.TimeoutError:
             allowed, reason = False, "No answer on the page within the timeout; the action was not approved."
@@ -275,7 +303,7 @@ ROOM: Room | None = None
 def refused(request: Request, needs_room_header: bool = True) -> Response | None:
     reason = room.refusal_of_request(
         {name.lower(): value for name, value in request.headers.items()}, CFG["room_port"],
-        CFG["room_hosts"], CFG["room_allowed_logins"], needs_room_header)
+        CFG["room_hosts"], CFG["room_allowed_logins"], needs_room_header, LOCAL_DOOR)
     if reason is None:
         return None
     log(f"[room] refused {request.method} {request.url.path}: {reason}")
@@ -283,13 +311,13 @@ def refused(request: Request, needs_room_header: bool = True) -> Response | None
 
 
 async def page(request: Request):
-    return refused(request, needs_room_header=False) or FileResponse(PAGE, headers={"Cache-Control": "no-store"})
+    return refused(request, needs_room_header=False) or FileResponse(PAGE, headers=PAGE_HEADERS)
 
 
 async def events(request: Request):
     if (no := refused(request)) is not None:
         return no
-    listener: asyncio.Queue = asyncio.Queue()
+    listener: asyncio.Queue = asyncio.Queue(maxsize=LISTENER_EVENTS_KEPT)
 
     async def lines():
         for event in [*ROOM.recent, *(ask for _, ask in ROOM.asks.values())]:
@@ -301,6 +329,8 @@ async def events(request: Request):
                     event = await asyncio.wait_for(listener.get(), HEARTBEAT_S)
                 except asyncio.TimeoutError:
                     event = {"type": "alive"}
+                if listener not in ROOM.listeners:
+                    return   # tell dropped this listener for falling behind, so its stream ends here
                 yield json.dumps(event) + "\n"
         finally:
             ROOM.listeners.discard(listener)
@@ -349,6 +379,9 @@ async def say(request: Request):
 async def share(request: Request):
     if (no := refused(request)) is not None:
         return no
+    if len(ROOM.shared_waiting) >= MOST_SHARED_WAITING:
+        return JSONResponse({"error": "Enough files are already waiting. Say something first, so the agent takes them."},
+                            status_code=429)
     name = room.safe_shared_name(unquote(request.headers.get("x-filename", "")))
     if name is None:
         return JSONResponse({"error": "The room takes images, PDFs and text files."}, status_code=400)
@@ -361,7 +394,7 @@ async def share(request: Request):
     for made in (folder.parent, folder):
         made.mkdir(parents=True, exist_ok=True)
         made.chmod(0o700)
-    saved = folder / f"{datetime.now().strftime('%H%M%S')}-{secrets.token_hex(2)}-{name}"
+    saved = folder / f"{datetime.now().strftime('%H%M%S')}-{secrets.token_hex(8)}-{name}"
     with open(os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
         out.write(content)
     ROOM.shared_waiting.append(str(saved))
@@ -403,6 +436,11 @@ async def shown_file(request: Request):
     if held is None:
         return Response(status_code=404)
     content, media_type = held
+    if isinstance(content, Path):
+        # The file is checked again as it is served, since a folder may have become hidden or the path a symlink since.
+        content = room.showable_file(str(content), ROOM.show_folders(), CFG["room_hidden_dirs"])
+        if content is None:
+            return Response(status_code=404)
     # The sandbox keeps an SVG opened by its own address from running anything as the room's page.
     headers = {"Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
                "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600"}
@@ -418,7 +456,7 @@ async def lifespan(app):
     started = time.time()
     await ROOM.brain.start()
     await asyncio.to_thread(mouth.warm)
-    log(f"[room] ready in {time.time() - started:.1f} s on http://127.0.0.1:{CFG['room_port']}")
+    log(f"[room] ready in {time.time() - started:.1f} s on {door_address()}")
     yield
     await ROOM.stop_turn("The room is closing.")
     await ROOM.brain.stop()
@@ -436,8 +474,32 @@ app = Starlette(lifespan=lifespan, routes=[
 ])
 
 
+def door_socket() -> Path:
+    """Where the socket door is: in the user's runtime folder when there is one, else in room_dir."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    folder = Path(runtime) / "backtalk-room" if runtime else Path(CFG["room_dir"]) / "run"
+    return folder / "room.sock"
+
+
+def door_address() -> str:
+    return f"http://127.0.0.1:{CFG['room_port']}" if LOCAL_DOOR else f"unix:{door_socket()}"
+
+
 def main():
-    uvicorn.run(app, host="127.0.0.1", port=int(CFG["room_port"]), log_level="warning")
+    global LOCAL_DOOR
+    LOCAL_DOOR = "--local" in sys.argv[1:]
+    if LOCAL_DOOR:
+        log(f"[room] local mode: every user of this machine can reach the room on {door_address()}")
+        uvicorn.run(app, host="127.0.0.1", port=int(CFG["room_port"]), log_level="warning")
+        return
+    socket = door_socket()
+    # uvicorn leaves the socket open to every user, so the folder it sits in is what keeps them out.
+    socket.parent.mkdir(parents=True, exist_ok=True)
+    socket.parent.chmod(0o700)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(socket)   # a socket left by an earlier run would stop this one from listening
+    log(f"[room] listening on the socket {socket}; reach it with: tailscale serve unix:{socket}")
+    uvicorn.run(app, uds=str(socket), log_level="warning")
 
 
 if __name__ == "__main__":

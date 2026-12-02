@@ -1,5 +1,6 @@
-"""These prove the room's decisions: who may come in, which files may be shown, and how audio and names are read."""
+"""These prove the room's decisions: who may come in, which files may be shown, how an ask is worded, and how audio and names are read."""
 import io
+import json
 import tempfile
 import unittest
 import wave
@@ -7,15 +8,22 @@ from pathlib import Path
 
 import numpy as np
 
-from backtalk import room
+from backtalk import permission_words, room
 
 PORT = 8765
 TAILNET_HOST = "desk.example.ts.net"
 ERIK = "erik@example.com"
+LOCAL_HOST = f"127.0.0.1:{PORT}"
 
 
-def refusal(headers, needs_room_header=True, hosts=(TAILNET_HOST,), logins=(ERIK,)):
-    return room.refusal_of_request(headers, PORT, hosts, logins, needs_room_header)
+def refusal(headers, needs_room_header=True, hosts=(TAILNET_HOST,), logins=(ERIK,), local_door=False):
+    return room.refusal_of_request(headers, PORT, hosts, logins, needs_room_header, local_door)
+
+
+def through_the_socket(**extra):
+    """A request as tailscale serve hands it to the socket door, from Erik's phone on the room's own page."""
+    return {"host": TAILNET_HOST, "origin": f"https://{TAILNET_HOST}", "x-backtalk-room": "1",
+            "tailscale-user-login": ERIK, **extra}
 
 
 def wav(rate, samples, channels=1, width=2):
@@ -28,42 +36,124 @@ def wav(rate, samples, channels=1, width=2):
     return clip.getvalue()
 
 
-class WhoMayComeIn(unittest.TestCase):
-    def test_the_local_browser_comes_in_with_the_rooms_header(self):
-        self.assertIsNone(refusal({"host": f"127.0.0.1:{PORT}", "x-backtalk-room": "1"}))
-        self.assertIsNone(refusal({"host": f"localhost:{PORT}", "x-backtalk-room": "1",
-                                   "origin": f"http://localhost:{PORT}"}))
+class WhoMayComeInBySocket(unittest.TestCase):
+    """The default door: every visitor arrives through tailscale serve and must carry an allowed login."""
 
-    def test_an_allowed_tailscale_login_comes_in_through_the_tailnet_name(self):
-        self.assertIsNone(refusal({"host": TAILNET_HOST, "x-backtalk-room": "1",
-                                   "origin": f"https://{TAILNET_HOST}", "tailscale-user-login": ERIK}))
-        self.assertIsNone(refusal({"host": TAILNET_HOST, "x-backtalk-room": "1",
-                                   "tailscale-user-login": ERIK.upper()}), "a login is compared without case")
+    def test_an_allowed_login_on_the_tailnet_name_comes_in(self):
+        self.assertIsNone(refusal(through_the_socket()))
+        self.assertIsNone(refusal(through_the_socket(host=f"{TAILNET_HOST}:443")), "the HTTPS port may be named")
+        self.assertIsNone(refusal(through_the_socket(host=TAILNET_HOST.upper(), origin=f"https://{TAILNET_HOST.upper()}",
+                                                     **{"tailscale-user-login": ERIK.upper()})),
+                          "the Host, the Origin and the login are compared without case")
+        page_load = through_the_socket()
+        del page_load["origin"], page_load["x-backtalk-room"]
+        self.assertIsNone(refusal(page_load, needs_room_header=False), "a page load sends neither")
 
-    def test_another_tailscale_login_is_refused(self):
-        self.assertIn("login", refusal({"host": TAILNET_HOST, "x-backtalk-room": "1",
-                                        "tailscale-user-login": "someone@example.com"}))
+    def test_a_visitor_without_a_login_is_refused(self):
+        visitor = through_the_socket()
+        del visitor["tailscale-user-login"]
+        self.assertIn("login", refusal(visitor))
+        self.assertIn("login", refusal(through_the_socket(**{"tailscale-user-login": ""})))
 
-    def test_nobody_arrives_through_tailscale_until_a_login_is_allowed(self):
-        self.assertIn("login", refusal({"host": TAILNET_HOST, "x-backtalk-room": "1",
-                                        "tailscale-user-login": ERIK}, logins=()))
+    def test_someone_elses_login_is_refused(self):
+        self.assertIn("login", refusal(through_the_socket(**{"tailscale-user-login": "someone@example.com"})))
 
-    def test_a_visitor_on_the_tailnet_name_with_no_login_is_refused(self):
-        self.assertIn("Tailscale", refusal({"host": TAILNET_HOST, "x-backtalk-room": "1"}))
+    def test_nobody_comes_in_until_a_login_is_allowed(self):
+        self.assertIn("login", refusal(through_the_socket(), logins=()))
+
+    def test_a_local_host_is_refused_even_with_an_allowed_login(self):
+        for host in (LOCAL_HOST, f"localhost:{PORT}"):
+            self.assertIn("address", refusal(through_the_socket(host=host, origin=f"http://{host}")), host)
+            self.assertIn("address", refusal(through_the_socket(host=host, origin=f"http://{host}"),
+                                             needs_room_header=False), host)
+            self.assertIsNotNone(refusal({"host": host, "x-backtalk-room": "1"}),
+                                 f"{host} with no login is no way in at the socket door")
 
     def test_a_host_the_room_does_not_answer_on_is_refused(self):
-        self.assertIn("address", refusal({"host": f"evil.example:{PORT}", "x-backtalk-room": "1"}))
-        self.assertIn("address", refusal({"host": TAILNET_HOST, "x-backtalk-room": "1",
-                                          "tailscale-user-login": ERIK}, hosts=()))
-        self.assertIn("address", refusal({"x-backtalk-room": "1"}), "a request with no Host is refused")
+        self.assertIn("address", refusal(through_the_socket(host="evil.example", origin="https://evil.example")))
+        self.assertIn("address", refusal(through_the_socket(), hosts=()))
+        visitor = through_the_socket()
+        del visitor["host"]
+        self.assertIn("address", refusal(visitor), "a request with no Host is refused")
 
-    def test_another_sites_page_is_refused_by_its_origin(self):
-        self.assertIn("another site", refusal({"host": f"127.0.0.1:{PORT}", "x-backtalk-room": "1",
-                                               "origin": "https://evil.example"}))
+    def test_an_origin_that_is_not_the_rooms_https_page_is_refused(self):
+        for origin in ("null", f"http://{TAILNET_HOST}", "https://evil.example", ""):
+            self.assertIn("another site", refusal(through_the_socket(origin=origin)), origin)
 
     def test_a_call_without_the_rooms_header_is_refused_and_a_page_load_is_not(self):
-        self.assertIn("own page", refusal({"host": f"127.0.0.1:{PORT}"}))
-        self.assertIsNone(refusal({"host": f"127.0.0.1:{PORT}"}, needs_room_header=False))
+        visitor = through_the_socket()
+        del visitor["x-backtalk-room"]
+        self.assertIn("own page", refusal(visitor))
+        self.assertIsNone(refusal(visitor, needs_room_header=False))
+
+
+class WhoMayComeInByLocalPort(unittest.TestCase):
+    """The --local door: a browser on this machine, and never a visitor sent through tailscale serve."""
+
+    def local_refusal(self, headers, needs_room_header=True):
+        return refusal(headers, needs_room_header, local_door=True)
+
+    def test_the_local_browser_comes_in_with_the_rooms_header(self):
+        self.assertIsNone(self.local_refusal({"host": LOCAL_HOST, "x-backtalk-room": "1"}))
+        self.assertIsNone(self.local_refusal({"host": f"localhost:{PORT}", "x-backtalk-room": "1",
+                                              "origin": f"http://localhost:{PORT}"}))
+        self.assertIsNone(self.local_refusal({"host": LOCAL_HOST}, needs_room_header=False))
+
+    def test_any_login_header_is_refused(self):
+        for login in (ERIK, "someone@example.com", ""):
+            self.assertIn("socket", self.local_refusal({"host": LOCAL_HOST, "x-backtalk-room": "1",
+                                                        "tailscale-user-login": login}), login)
+
+    def test_the_tailnet_name_is_refused(self):
+        self.assertIn("address", self.local_refusal({"host": TAILNET_HOST, "x-backtalk-room": "1",
+                                                     "origin": f"https://{TAILNET_HOST}"}))
+        self.assertIn("address", self.local_refusal({"host": f"evil.example:{PORT}", "x-backtalk-room": "1"}))
+
+    def test_an_origin_that_is_not_the_local_page_is_refused(self):
+        for origin in ("null", f"https://{LOCAL_HOST}", "https://evil.example"):
+            self.assertIn("another site", self.local_refusal({"host": LOCAL_HOST, "x-backtalk-room": "1",
+                                                              "origin": origin}), origin)
+
+    def test_a_call_without_the_rooms_header_is_refused(self):
+        self.assertIn("own page", self.local_refusal({"host": LOCAL_HOST}))
+
+
+class TheWordsOfAnAsk(unittest.TestCase):
+    """The page shows literal_ask on every ask; permission_words gives the short spoken form."""
+
+    def setUp(self):
+        self.saved_extra_dirs = permission_words.CFG.get("extra_dirs")
+        permission_words.CFG["extra_dirs"] = ["/home/erik/vault"]
+
+    def tearDown(self):
+        permission_words.CFG["extra_dirs"] = self.saved_extra_dirs
+
+    def test_a_command_keeps_every_line(self):
+        self.assertEqual(room.literal_ask("Bash", {"command": "ls\nrm -r ~/work"}), "ls\nrm -r ~/work")
+
+    def test_a_path_is_shown_after_its_climbs_are_worked_out(self):
+        self.assertEqual(room.literal_ask("Write", {"file_path": "/home/erik/vault/../.ssh/authorized_keys",
+                                                    "content": "key"}), "/home/erik/.ssh/authorized_keys")
+        self.assertEqual(room.literal_ask("NotebookEdit", {"notebook_path": "/tmp/a/./b/../c.ipynb"}), "/tmp/a/c.ipynb")
+
+    def test_another_tool_shows_its_whole_input(self):
+        given = {"url": "https://example.com", "prompt": "send this\nto that"}
+        self.assertEqual(json.loads(room.literal_ask("mcp__mail__send", given)), given)
+
+    def test_a_long_ask_is_cut_and_says_so(self):
+        shown = room.literal_ask("Bash", {"command": "x" * 4500})
+        self.assertEqual(shown, "x" * 4000 + "\n… and 500 more characters")
+        self.assertEqual(room.literal_ask("Bash", {"command": "x" * 4000}), "x" * 4000, "nothing is cut at the limit")
+
+    def test_a_command_with_a_newline_or_a_lone_ampersand_is_worded_as_chained(self):
+        for command in ("ls\nrm -r ~/work", "sleep 1 & rm -r ~/work"):
+            self.assertIn("chained", permission_words.human_what("Bash", {"command": command}, None), command)
+            self.assertIn("chained", permission_words.full_detail("Bash", {"command": command}, None), command)
+        self.assertNotIn("chained", permission_words.human_what("Bash", {"command": "ls -la"}, None))
+
+    def test_a_path_that_climbs_out_of_the_vault_is_not_called_a_vault_note(self):
+        self.assertIn("note in your vault", permission_words.human_what("Write", {"file_path": "/home/erik/vault/a.md"}, None))
+        self.assertNotIn("vault", permission_words.human_what("Write", {"file_path": "/home/erik/vault/../outside/a.md"}, None))
 
 
 class WhatMayBeShown(unittest.TestCase):
@@ -126,6 +216,13 @@ class HowAudioAndNamesAreRead(unittest.TestCase):
             room.speech_from_wav(b"not a wav file")
         with self.assertRaises(ValueError):
             room.speech_from_wav(wav(room.SPEECH_RATE, [1, 2, 3], width=1))
+
+    def test_a_clip_rate_outside_what_a_recording_has_is_refused(self):
+        for rate in (7999, 96001, 1):
+            with self.assertRaises(ValueError, msg=rate):
+                room.speech_from_wav(wav(rate, [1, 2, 3]))
+        for rate in (8000, 96000):
+            self.assertGreater(room.speech_from_wav(wav(rate, np.zeros(rate // 10, dtype=np.int16))).size, 0, rate)
 
     def test_speech_written_as_wav_reads_back_the_same(self):
         samples = np.array([0, 1000, -1000, 32767, -32768], dtype=np.int16)

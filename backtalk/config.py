@@ -161,16 +161,20 @@ DEFAULTS = {
     "thinking_sound": "assets/thinking.wav",
     # THE ROOM (web.py, `pixi run room`): a page to talk to the agent
     # from a phone, with a stage where both sides show things. The
-    # server listens on this machine only (127.0.0.1); other devices
-    # reach it through `tailscale serve`, which adds HTTPS and names
-    # the visitor.
+    # server opens no TCP port: it listens on a Unix socket in a folder
+    # only you may enter ($XDG_RUNTIME_DIR/backtalk-room, else
+    # room_dir/run), and other devices reach it through
+    # `tailscale serve unix:<socket>`, which adds HTTPS and names the
+    # visitor. The start log prints the socket's path.
+    # The port is used only by `python -m backtalk.web --local`, which
+    # listens on 127.0.0.1 for trying the room on this machine, where
+    # every user of the machine can reach it.
     "room_port": 8765,
     # The tailnet logins allowed in, as Tailscale reports them. Empty
-    # means nobody arrives through Tailscale: the page then works only
-    # from this machine's own browser.
+    # means nobody comes in through the socket.
     "room_allowed_logins": [],
-    # The names the page is reached by, besides 127.0.0.1 and localhost:
-    # this machine's Tailscale HTTPS name. Any other Host is refused.
+    # This machine's Tailscale HTTPS name, which the page is reached by
+    # through the socket. Any other Host is refused there.
     "room_hosts": [],
     # Where files shared from the page are kept.
     "room_dir": "~/.local/share/backtalk-room",

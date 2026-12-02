@@ -10,9 +10,12 @@
 
 web.py serves the room. Everything here is a pure function, so
 tests/test_room.py proves it with the standard library alone: who may
-come in, which files may be shown, and how audio and names are read.
+come in, which files may be shown, how an ask is put in words, and how
+audio and names are read.
 """
 import io
+import json
+import os
 import re
 import wave
 from pathlib import Path
@@ -21,6 +24,9 @@ import numpy as np
 import webrtcvad
 
 SPEECH_RATE = 16000
+LEAST_CLIP_RATE = 8000            # a clip outside these rates is no recording a browser makes
+MOST_CLIP_RATE = 96000
+ASK_DETAIL_CHARACTERS = 4000      # past this an ask's literal form is cut, and the cut is said
 VOICE_FRAME_MS = 30               # the detector takes frames of 10, 20 or 30 ms
 VOICE_DETECTOR_STRICTNESS = 2     # 0 takes the most for a voice, 3 the least
 ROOM_HEADER = "x-backtalk-room"
@@ -36,37 +42,75 @@ def local_hosts(port: int) -> set[str]:
     return {f"127.0.0.1:{port}", f"localhost:{port}"}
 
 
+def tailnet_host(value: str) -> str:
+    """A Host as the room compares it: without case, and without the HTTPS port a client may name."""
+    host = (value or "").strip().lower()
+    return host[:-len(":443")] if host.endswith(":443") else host
+
+
 def refusal_of_request(headers: dict, port: int, allowed_hosts, allowed_logins,
-                       needs_room_header: bool) -> str | None:
+                       needs_room_header: bool, local_door: bool) -> str | None:
     """Why a request is refused, or None when it may come in.
 
-    `headers` has lower-case names. Four checks, each closing one way in:
-    - the Host must be one this room is reached by, which stops a web page
-      that points its own name at this machine (DNS rebinding);
-    - an Origin, when the browser sends one, must be the room's own page,
-      which stops any other site's page from posting here;
-    - a call that changes or reveals anything must carry the room's own
-      header, which a plain form or image tag on another site cannot add;
-    - a visitor arriving through Tailscale must be an allowed login, and a
-      visitor with no login must be on this machine itself.
+    `headers` has lower-case names. The room has two doors, and a request
+    is checked against the one the room was started with:
+    - the socket door (local_door False) is a Unix socket that only this
+      user and `tailscale serve` can open, so every visitor arrives through
+      Tailscale and must carry an allowed login, on the tailnet name;
+    - the local door (local_door True) is 127.0.0.1, for trying the room on
+      this machine, so the Host must be a local one and a login header is
+      refused, since it means serve was pointed at the port.
+    At either door, the Host check stops a web page that points its own
+    name at this machine (DNS rebinding), the Origin check stops another
+    site's page from posting here, and the room's own header, which a plain
+    form or image tag on another site cannot add, must be on every call
+    that changes or reveals anything.
     """
-    host = (headers.get("host") or "").strip().lower()
-    local = local_hosts(port)
-    known = local | {name.strip().lower() for name in allowed_hosts or []}
-    if host not in known:
-        return "this address is not one the room answers on"
-    origin = (headers.get("origin") or "").strip().lower()
-    if origin and origin.split("://", 1)[-1] != host:
+    if local_door:
+        host = (headers.get("host") or "").strip().lower()
+        if host not in local_hosts(port):
+            return "this address is not one the room answers on"
+        scheme = "http"
+    else:
+        host = tailnet_host(headers.get("host"))
+        if host not in {tailnet_host(name) for name in allowed_hosts or []}:
+            return "this address is not one the room answers on"
+        scheme = "https"
+    if "origin" in headers and headers["origin"].strip().lower() != f"{scheme}://{host}":
         return "the request came from another site's page"
     if needs_room_header and headers.get(ROOM_HEADER) != "1":
         return "the request did not come from the room's own page"
+    if local_door:
+        if LOGIN_HEADER in headers:
+            return "a visitor through Tailscale must come in by the socket, not the local port"
+        return None
     login = (headers.get(LOGIN_HEADER) or "").strip().lower()
-    if login:
-        if login not in {name.strip().lower() for name in allowed_logins or []}:
-            return "this Tailscale login is not allowed into the room"
-    elif host not in local:
-        return "a visitor from another device must arrive through Tailscale"
+    if not login:
+        return "a visitor must arrive through Tailscale with a login"
+    if login not in {name.strip().lower() for name in allowed_logins or []}:
+        return "this Tailscale login is not allowed into the room"
     return None
+
+
+def literal_ask(tool_name: str, tool_input) -> str:
+    """The whole of what an ask would let the agent do, for the page to show as text.
+
+    The agent writes tool_input itself, so nothing is summarised here: a
+    command keeps its newlines, a path is shown after `~` and `..` are
+    worked out, and any other tool shows its whole input. Past
+    ASK_DETAIL_CHARACTERS the text is cut, and the cut is said on its own line.
+    """
+    given = tool_input or {}
+    path = str(given.get("file_path") or given.get("notebook_path") or "")
+    if tool_name == "Bash":
+        text = str(given.get("command", ""))
+    elif tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit") and path:
+        text = os.path.normpath(os.path.expanduser(path))
+    else:
+        text = json.dumps(given, indent=1, sort_keys=True, default=str)
+    if len(text) > ASK_DETAIL_CHARACTERS:
+        text = f"{text[:ASK_DETAIL_CHARACTERS]}\n… and {len(text) - ASK_DETAIL_CHARACTERS} more characters"
+    return text
 
 
 def speech_from_wav(data: bytes) -> np.ndarray:
@@ -74,13 +118,17 @@ def speech_from_wav(data: bytes) -> np.ndarray:
 
     It takes 16-bit PCM only. A stereo clip keeps its first channel, and
     a clip at another rate is resampled, since a phone's browser does not
-    always honour the rate it was asked for. Raises ValueError otherwise.
+    always honour the rate it was asked for. Raises ValueError otherwise,
+    and for a rate outside LEAST_CLIP_RATE to MOST_CLIP_RATE, which would
+    make the resampling ask for an absurd number of samples.
     """
     try:
         with wave.open(io.BytesIO(data), "rb") as clip:
             if clip.getsampwidth() != 2:
                 raise ValueError("the clip is not 16-bit audio")
             channels, rate = clip.getnchannels(), clip.getframerate()
+            if not LEAST_CLIP_RATE <= rate <= MOST_CLIP_RATE:
+                raise ValueError(f"the clip's rate of {rate} Hz is not one a recording has")
             samples = np.frombuffer(clip.readframes(clip.getnframes()), dtype=np.int16)
     except (wave.Error, EOFError) as error:
         raise ValueError(f"the clip is not a WAV file ({error})") from error
