@@ -49,7 +49,7 @@
 
   .ask { background: var(--raised); border: 1px solid var(--accent); border-radius: 10px; padding: 12px; margin: 0 0 12px; }
   .ask p { margin: 0 0 10px; }
-  .ask .detail { color: var(--muted); font-size: 0.9rem; word-break: break-word; }
+  .ask .detail { color: var(--muted); font-size: 0.9rem; word-break: break-word; white-space: pre-wrap; font-family: ui-monospace, monospace; }
   .ask .choices { display: flex; gap: 8px; }
 
   button, .file-button {
@@ -296,25 +296,39 @@ byId("share").addEventListener("change", async (event) => {
 
 // ---- the microphone ------------------------------------------------------------------------
 // This finds stretches of speech in a microphone's samples. It runs inside the audio thread (see microphoneReady),
-// and it is a plain class so that it can be tried in the page with made-up samples.
+// and it is a plain class so that tests/speech_finder_check.mjs can try it with made-up and recorded sound.
+// Loudness alone is not speech: a breath on a headset microphone is as loud as a word. So a stretch opens only on
+// voiced sound, which repeats at the pitch of a voice, and a breath or a rumble does not.
 class SpeechFinder {
-  static LEAST_LEVEL = 0.012;      // nothing quieter than this counts as speech, however quiet the room
-  static START_SECONDS = 0.12;     // this much loud sound in a row opens a stretch of speech
-  static END_QUIET_SECONDS = 0.9;  // this much quiet in a row closes it
-  static BEFORE_SECONDS = 0.4;     // this much sound from before the start is kept, so no first syllable is lost
-  static LEAST_VOICED_SECONDS = 0.25;
+  static FRAME_SECONDS = 0.032;      // the sound is judged a frame at a time
+  static JUDGED_RATE = 8000;         // and at about this rate, which is enough to find a voice's pitch
+  static RUMBLE_HZ = 150;            // sound below this is taken out first: wind and breath on the microphone
+  static LEAST_LEVEL = 0.006;        // nothing quieter than this counts, however quiet the room
+  static LEAST_PITCH_HZ = 80;
+  static MOST_PITCH_HZ = 400;
+  static LEAST_REPEAT = 0.5;       // how alike a frame must be to itself one pitch period later, from 0 to 1
+  static START_SECONDS = 0.1;        // this much voiced sound in a row opens a stretch of speech
+  static END_QUIET_SECONDS = 0.9;    // this long with no voiced sound closes it
+  static BEFORE_SECONDS = 0.4;       // this much sound from before the start is kept, so no first consonant is lost
   static MOST_SECONDS = 30;
 
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.noiseFloor = 0.004;
+    this.thinning = Math.max(1, Math.round(sampleRate / SpeechFinder.JUDGED_RATE));
+    this.judgedRate = sampleRate / this.thinning;
+    this.frame = new Float32Array(Math.round(SpeechFinder.FRAME_SECONDS * this.judgedRate));
+    const smoothing = 1 / (2 * Math.PI * SpeechFinder.RUMBLE_HZ);
+    this.rumbleKeep = smoothing / (smoothing + 1 / sampleRate);
+    this.lastIn = 0; this.lastOut = 0;
+    this.thinSum = 0; this.thinCount = 0; this.frameFill = 0;
+    this.noiseFloor = 0.003;
     this.forget();
   }
 
   forget() {
     this.speaking = false;
     this.blocks = []; this.heldSeconds = 0;
-    this.loudSeconds = 0; this.gapSeconds = 0; this.quietSeconds = 0; this.voicedSeconds = 0;
+    this.voicedRun = 0; this.gapSeconds = 0; this.quietSeconds = 0;
   }
 
   static joined(blocks) {
@@ -324,40 +338,68 @@ class SpeechFinder {
     return samples;
   }
 
-  // Takes the next block of samples and returns what happened in it: a start, a finished clip, or a dropped noise.
+  // Takes the next block of samples and returns what happened in it: the start of speech, or a finished clip.
   feed(block) {
-    const events = [], seconds = block.length / this.sampleRate;
-    let sum = 0;
-    for (let i = 0; i < block.length; i++) sum += block[i] * block[i];
-    const level = Math.sqrt(sum / block.length);
-    const loud = level > Math.max(SpeechFinder.LEAST_LEVEL, this.noiseFloor * 3.5);
-    this.blocks.push(block); this.heldSeconds += seconds;
+    const events = [];
+    this.blocks.push(block); this.heldSeconds += block.length / this.sampleRate;
+    for (let i = 0; i < block.length; i++) {
+      this.lastOut = this.rumbleKeep * (this.lastOut + block[i] - this.lastIn);
+      this.lastIn = block[i];
+      this.thinSum += this.lastOut;
+      if (++this.thinCount < this.thinning) continue;
+      this.frame[this.frameFill++] = this.thinSum / this.thinning;
+      this.thinSum = 0; this.thinCount = 0;
+      if (this.frameFill === this.frame.length) { this.frameFill = 0; this.judgeFrame(events); }
+    }
+    return events;
+  }
+
+  // How alike the frame is to itself one pitch period later, at the best period a voice could have.
+  repeatOf(frame) {
+    const shortest = Math.floor(this.judgedRate / SpeechFinder.MOST_PITCH_HZ);
+    const longest = Math.min(frame.length - 1, Math.ceil(this.judgedRate / SpeechFinder.LEAST_PITCH_HZ));
+    let best = 0;
+    for (let period = shortest; period <= longest; period++) {
+      let both = 0, early = 0, late = 0;
+      for (let i = 0; i + period < frame.length; i++) {
+        both += frame[i] * frame[i + period]; early += frame[i] * frame[i]; late += frame[i + period] * frame[i + period];
+      }
+      best = Math.max(best, both / Math.sqrt(early * late + 1e-12));
+    }
+    return best;
+  }
+
+  judgeFrame(events) {
+    const frame = this.frame, seconds = frame.length / this.judgedRate;
+    let energy = 0;
+    for (let i = 0; i < frame.length; i++) energy += frame[i] * frame[i];
+    const level = Math.sqrt(energy / frame.length);
+    const loud = level > Math.max(SpeechFinder.LEAST_LEVEL, this.noiseFloor * 3);
+    const voiced = loud && this.repeatOf(frame) >= SpeechFinder.LEAST_REPEAT;
 
     if (!this.speaking) {
-      // The floor follows the room's own noise, quickly down and slowly up.
-      this.noiseFloor += (level - this.noiseFloor) * (level < this.noiseFloor ? 0.1 : 0.002);
-      if (loud) { this.loudSeconds += seconds; this.gapSeconds = 0; }
-      else { this.gapSeconds += seconds; if (this.gapSeconds > 0.08) this.loudSeconds = 0; }
-      while (this.heldSeconds > SpeechFinder.BEFORE_SECONDS && this.blocks.length > 1) {
+      // The floor follows the room's own noise, quickly down and slowly up, and never follows a voice.
+      if (!voiced) this.noiseFloor += (level - this.noiseFloor) * (level < this.noiseFloor ? 0.5 : 0.01);
+      if (voiced) { this.voicedRun += seconds; this.gapSeconds = 0; }
+      else { this.gapSeconds += seconds; if (this.gapSeconds > 0.1) this.voicedRun = 0; }
+      while (this.heldSeconds > SpeechFinder.BEFORE_SECONDS + this.voicedRun && this.blocks.length > 1) {
         this.heldSeconds -= this.blocks.shift().length / this.sampleRate;
       }
-      if (this.loudSeconds >= SpeechFinder.START_SECONDS) {
-        this.speaking = true; this.voicedSeconds = this.loudSeconds; this.quietSeconds = 0;
+      if (this.voicedRun >= SpeechFinder.START_SECONDS) {
+        this.speaking = true; this.quietSeconds = 0;
         events.push({ type: "start" });
       }
-      return events;
+      return;
     }
 
-    if (loud) { this.quietSeconds = 0; this.voicedSeconds += seconds; } else this.quietSeconds += seconds;
+    this.quietSeconds = voiced ? 0 : this.quietSeconds + seconds;
     const tooLong = this.heldSeconds >= SpeechFinder.MOST_SECONDS;
     if (this.quietSeconds >= SpeechFinder.END_QUIET_SECONDS || tooLong) {
-      if (this.voicedSeconds >= SpeechFinder.LEAST_VOICED_SECONDS) events.push({ type: "clip", samples: SpeechFinder.joined(this.blocks) });
-      else events.push({ type: "dropped" });
-      // A sound that never went quiet is the room's noise now, so the floor rises to it.
+      events.push({ type: "clip", samples: SpeechFinder.joined(this.blocks) });
+      // A voiced sound that never stopped is the room's own sound now, music or a radio, so the floor rises to it.
       if (tooLong) this.noiseFloor = level;
       this.forget();
     }
-    return events;
   }
 }
 
@@ -444,8 +486,6 @@ function heardFromMicrophone(event) {
     lastActivity = Date.now();
     holdVoice();            // the agent stops talking the moment the person starts
     stateLine.textContent = "Listening";
-  } else if (event.type === "dropped") {
-    releaseVoice(); setState(roomState);
   } else if (event.type === "clip" && (event.held || lineOpen)) {
     sendSpeech(event.samples, !event.held);
   }

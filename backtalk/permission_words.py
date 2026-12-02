@@ -74,7 +74,7 @@ def full_detail(tool, tool_input, ctx):
         raw = str(d.get("command", ""))
         cmd = " ".join(raw.split())
         chained = any(m in raw for m in CHAIN_MARKS)
-        line =("a chained command: " if chained else
+        line = ("a chained command: " if chained else
                 "run a command: ") + cmd[:90]
         if len(cmd) > 90:
             line += (f", and {len(cmd) - 90} more characters. "
