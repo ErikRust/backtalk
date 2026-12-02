@@ -64,6 +64,8 @@ from backtalk.brain import WarmBrain
 from backtalk.config import CFG
 from backtalk.ears import Ears, record_held, warm as warm_ears
 from backtalk.mouth import Mouth
+from backtalk.permission_words import (full_detail as _full_detail,
+                                       human_what as _human_what)
 from backtalk.ptt import PTTListener
 from backtalk.vlog import log
 
@@ -109,7 +111,6 @@ _MIC = {"mode": "ptt", "gen": 0, "btn": False}
 _YES = {"yes", "yeah", "yep", "yup", "sure", "approve", "approved",
         "go ahead", "do it", "yes please", "yes sir", "yes boss",
         "yes go ahead", "go for it", "green light", "okay", "ok", "y"}
-_CHAIN_MARKS = ("&&", "||", ";", "|", "$(", "`", "\n")
 
 
 def _norm_speech(text):
@@ -130,72 +131,9 @@ def _deny_pending(reason=_INTERRUPT_ANSWER):
         f.set_result(reason)
 
 
-def _human_what(tool, tool_input, ctx):
-    """The SHORT spoken form, built for a person who has never seen a
-    terminal: plain words, no paths, no syntax. Built by code, never by
-    the model, so it cannot understate; and every ask offers "details",
-    which reads the full literal form below. (Field case: the gate read
-    whole file paths and command syntax at a brand-new user.)"""
-    d = tool_input or {}
-    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-        path = str(d.get("file_path") or d.get("notebook_path")
-                   or "a file").replace("\\", "/")
-        name = path.rsplit("/", 1)[-1]
-        import os as _os
-        homes = [CFG.get("agent_dir", "")] + list(CFG.get("extra_dirs")
-                                                  or [])
-        in_vault = any(h and path.startswith(str(h).rstrip("/") + "/")
-                       for h in (CFG.get("extra_dirs") or []))
-        verb = "edit" if "Edit" in tool else "create or change"
-        if in_vault and name.endswith(".md"):
-            return f"{verb} a note in your vault called {name[:-3]}"
-        return f"{verb} a file called {name}"
-    if tool == "Bash":
-        cmd = " ".join(str(d.get("command", "")).split())
-        first = (cmd.split() or ["a"])[0].rsplit("/", 1)[-1]
-        chained = any(m in cmd for m in _CHAIN_MARKS)
-        return (f"run a {first} command in the terminal"
-                + (", with several chained parts" if chained else ""))
-    if tool == "WebFetch":
-        url = str(d.get("url", ""))
-        host = url.split("//", 1)[-1].split("/", 1)[0] or "a site"
-        return f"read a web page at {host}"
-    name = getattr(ctx, "display_name", None) or tool
-    return f"use the {name} tool"
-
-
 _DETAILS = {"details", "the details", "give me details",
             "give me the details", "what command", "what is it",
             "say more", "more", "what exactly", "the exact command"}
-
-
-def _full_detail(tool, tool_input, ctx):
-    """The full literal form, spoken only when the person asks for
-    "details". Never lets a long command hide its tail: truncation is
-    DISCLOSED and shell chaining is called out (the agent composes
-    tool_input itself, so this line must not be steerable into
-    understatement)."""
-    d = tool_input or {}
-    if tool == "Bash":
-        cmd = " ".join(str(d.get("command", "")).split())
-        chained = any(m in cmd for m in _CHAIN_MARKS)
-        line = ("a chained command: " if chained else
-                "run a command: ") + cmd[:90]
-        if len(cmd) > 90:
-            line += (f", and {len(cmd) - 90} more characters. "
-                     "Check the log before approving")
-        return line
-    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-        path = str(d.get("file_path") or d.get("notebook_path")
-                   or "a file").replace("\\", "/")
-        bits = path.rsplit("/", 2)
-        name = "/".join(bits[-2:]) if len(bits) >= 2 else path
-        return f"{'edit' if 'Edit' in tool else 'write'} the file {name}"
-    if tool == "WebFetch":
-        return f"fetch a web page: {str(d.get('url', ''))[:70]}"
-    desc = (getattr(ctx, "description", None) or "").strip()
-    name = getattr(ctx, "display_name", None) or tool
-    return f"use {name}" + (f", {desc[:70]}" if desc else "")
 
 
 def make_permission_gate(mouth):

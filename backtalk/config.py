@@ -159,6 +159,30 @@ DEFAULTS = {
     # a dead line. The bundled one ships in assets/; a relative path
     # resolves against this repo. Set "" to think in silence.
     "thinking_sound": "assets/thinking.wav",
+    # THE ROOM (web.py, `pixi run room`): a page to talk to the agent
+    # from a phone, with a stage where both sides show things. The
+    # server listens on this machine only (127.0.0.1); other devices
+    # reach it through `tailscale serve`, which adds HTTPS and names
+    # the visitor.
+    "room_port": 8765,
+    # The tailnet logins allowed in, as Tailscale reports them. Empty
+    # means nobody arrives through Tailscale: the page then works only
+    # from this machine's own browser.
+    "room_allowed_logins": [],
+    # The names the page is reached by, besides 127.0.0.1 and localhost:
+    # this machine's Tailscale HTTPS name. Any other Host is refused.
+    "room_hosts": [],
+    # Where files shared from the page are kept.
+    "room_dir": "~/.local/share/backtalk-room",
+    # Folders the agent may show images from, besides agent_dir,
+    # extra_dirs and room_dir. Folders in room_hidden_dirs are never
+    # shown, even inside an allowed folder.
+    "room_show_dirs": [],
+    "room_hidden_dirs": [],
+    # A Claude Code session id for the room to resume at launch, in
+    # place of a fresh session. Only one process may run a session at a
+    # time, so close that session's terminal first. Empty starts fresh.
+    "room_resume_id": "",
     # Spoken lines. {name} is replaced with "name" above.
     "greeting": "Voice line online. Hold {ptt_key} and talk to me.",
     "signoff": "Voice line closing. I'll be here when you need me.",
@@ -215,6 +239,9 @@ def load() -> dict:
     cfg["extra_dirs"] = [_expand(d) for d in cfg.get("extra_dirs", [])]
     cfg["signals_dir"] = _expand(cfg.get("signals_dir", "")) or str(REPO)
     cfg["barehands_state_dir"] = _expand(cfg.get("barehands_state_dir", ""))
+    cfg["room_dir"] = _expand(cfg.get("room_dir", ""))
+    for key in ("room_show_dirs", "room_hidden_dirs"):
+        cfg[key] = [_expand(d) for d in cfg.get(key) or []]
     thinking = _expand(cfg.get("thinking_sound", ""))
     if thinking and not os.path.isabs(thinking):
         thinking = str(REPO / thinking)

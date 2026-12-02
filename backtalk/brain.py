@@ -51,7 +51,13 @@ SESSION_FILE = os.path.join(CFG["signals_dir"], ".backtalk_session")
 
 class WarmBrain:
     def __init__(self, model: str | None = None, can_use_tool=None,
-                 resume_id: str | None = None):
+                 resume_id: str | None = None, extra_prompt: str = "",
+                 extra_options: dict | None = None):
+        # A front end other than the terminal loop (the room, web.py)
+        # adds its own instructions after DISCIPLINE and its own SDK
+        # options, such as in-process tools. Both are empty for main.py.
+        self._extra_prompt = extra_prompt
+        self._extra_options = dict(extra_options or {})
         # Full model id ON PURPOSE — never a bare alias. The SDK
         # resolves aliases through its own bundled CLI and can silently
         # land on an older model.
@@ -94,12 +100,13 @@ class WarmBrain:
                 cwd=CFG["agent_dir"],
                 model=self.model,
                 system_prompt={"type": "preset", "preset": "claude_code",
-                               "append": DISCIPLINE},
+                               "append": DISCIPLINE + self._extra_prompt},
                 include_partial_messages=True,
                 permission_mode=sdk_mode,
                 can_use_tool=self._can_use_tool,
                 add_dirs=CFG["extra_dirs"],
                 resume=rid,
+                **self._extra_options,
             )
         if resume:
             try:

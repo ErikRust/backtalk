@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101214">
+<title>The room</title>
+<style>
+  :root {
+    --ground: #101214; --panel: #181b1f; --raised: #20242a; --line: #2c3138;
+    --ink: #e8e6e1; --muted: #9aa0a8; --accent: #e8a53d; --accent-ink: #1a1408;
+    --danger: #e0655a; --ok: #6fbf8f;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--ground); color: var(--ink);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: grid; grid-template-rows: auto 1fr auto; height: 100dvh;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 16px; border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 1rem; margin: 0; font-weight: 600; }
+  #state { color: var(--muted); font-size: 0.9rem; margin-left: auto; }
+  #state[data-state="speaking"], #state[data-state="listening"] { color: var(--accent); }
+  #state[data-state="lost"] { color: var(--danger); }
+
+  main { display: grid; grid-template-columns: 1fr; overflow: hidden; }
+  @media (min-width: 900px) { main { grid-template-columns: 3fr 2fr; } }
+  #stage, #talk-log { overflow-y: auto; padding: 16px; }
+  #stage { display: grid; gap: 12px; align-content: start; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+  @media (max-width: 899px) { #stage { max-height: 45dvh; border-bottom: 1px solid var(--line); } #stage:empty { display: none; } }
+  @media (min-width: 900px) { #stage { border-right: 1px solid var(--line); } }
+  #stage:empty::after { content: "Things shown appear here."; color: var(--muted); }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin: 0; }
+  .card img { display: block; width: 100%; height: auto; background: #fff; cursor: zoom-in; }
+  .card figcaption, .card .words { padding: 8px 12px; font-size: 0.9rem; color: var(--muted); }
+  .card a { color: var(--accent); word-break: break-word; }
+  .card .who { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; }
+
+  .line { margin: 0 0 12px; max-width: 60ch; }
+  .line.person { color: var(--muted); }
+  .line.person::before { content: "You: "; }
+  .line.notice { color: var(--danger); }
+
+  .ask { background: var(--raised); border: 1px solid var(--accent); border-radius: 10px; padding: 12px; margin: 0 0 12px; }
+  .ask p { margin: 0 0 10px; }
+  .ask .detail { color: var(--muted); font-size: 0.9rem; word-break: break-word; }
+  .ask .choices { display: flex; gap: 8px; }
+
+  button, .file-button {
+    font: inherit; color: var(--ink); background: var(--raised);
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; cursor: pointer;
+  }
+  button:focus-visible, .file-button:focus-within, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.allow { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+
+  footer { border-top: 1px solid var(--line); padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); display: grid; gap: 10px; }
+  #typed-row { display: flex; gap: 8px; }
+  #typed { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .file-button input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  #waiting-shares { color: var(--muted); font-size: 0.85rem; min-height: 1.2em; }
+  #talk {
+    width: 100%; min-height: 64px; font-size: 1.1rem; font-weight: 600;
+    background: var(--accent); color: var(--accent-ink); border-color: var(--accent);
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #talk[data-held="true"] { background: var(--danger); border-color: var(--danger); color: #fff; }
+  #talk:disabled { opacity: 0.5; }
+
+  dialog { background: var(--ground); border: 0; padding: 0; max-width: 96vw; max-height: 96dvh; }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.85); }
+  dialog img { display: block; max-width: 96vw; max-height: 96dvh; background: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>The room</h1>
+  <span id="state" role="status" aria-live="polite" data-state="idle">Connecting…</span>
+</header>
+<main>
+  <section id="stage" aria-label="The stage"></section>
+  <section id="talk-log" aria-label="The conversation" aria-live="polite"></section>
+</main>
+<footer>
+  <div id="typed-row">
+    <input id="typed" type="text" autocomplete="off" placeholder="Type instead" aria-label="Type a message">
+    <label class="file-button">Share<input id="share" type="file" accept="image/*,application/pdf,.txt,.md" aria-label="Share a photo or file"></label>
+    <button id="send" type="button">Send</button>
+  </div>
+  <div id="waiting-shares" aria-live="polite"></div>
+  <button id="talk" type="button">Hold to talk</button>
+</footer>
+<dialog id="zoom" aria-label="The image, larger"><img alt=""></dialog>
+
+<script>
+"use strict";
+// The room's page: one client of the room's protocol (see backtalk/web.py).
+const ROOM_HEADERS = { "X-Backtalk-Room": "1" };
+const SPEECH_RATE = 16000;
+const RECONNECT_TRIES = 8;
+const STATE_WORDS = { idle: "Ready", listening: "Listening", thinking: "Thinking", speaking: "Speaking", lost: "Disconnected. Tap here to reconnect." };
+
+const byId = (id) => document.getElementById(id);
+const stage = byId("stage"), talkLog = byId("talk-log"), stateLine = byId("state");
+const talkButton = byId("talk"), typed = byId("typed"), waitingShares = byId("waiting-shares");
+
+function element(tag, className, text) {
+  const made = document.createElement(tag);
+  if (className) made.className = className;
+  if (text) made.textContent = text;   // text only, so nothing the room sends is read as markup
+  return made;
+}
+
+function setState(state) {
+  stateLine.dataset.state = state;
+  stateLine.textContent = STATE_WORDS[state] || state;
+}
+
+function addLine(kind, text) {
+  const line = element("p", "line " + kind, text);
+  talkLog.append(line);
+  line.scrollIntoView({ block: "end" });
+}
+
+// ---- playing the agent's voice, one clip after another -------------------------------------
+let audioContext = null, playing = null, clipsWaiting = [];
+
+function audioReady() {
+  if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioContext.state === "suspended") audioContext.resume();
+  return audioContext;
+}
+
+async function playNext() {
+  if (playing || clipsWaiting.length === 0 || !audioContext) return;
+  const bytes = Uint8Array.from(atob(clipsWaiting.shift()), (c) => c.charCodeAt(0));
+  try {
+    const source = audioContext.createBufferSource();
+    source.buffer = await audioContext.decodeAudioData(bytes.buffer);
+    source.connect(audioContext.destination);
+    source.onended = () => { playing = null; playNext(); };
+    playing = source;
+    source.start();
+  } catch (error) {
+    playing = null;
+    playNext();
+  }
+}
+
+function stopVoice() {
+  clipsWaiting = [];
+  if (playing) { playing.onended = null; try { playing.stop(); } catch (error) { /* it had already ended */ } playing = null; }
+}
+
+// ---- the stage ---------------------------------------------------------------------------
+function showOnStage(event) {
+  const card = element("figure", "card");
+  if (event.kind === "image") {
+    const image = element("img");
+    image.src = event.src;
+    image.alt = event.caption || "";
+    image.addEventListener("click", () => { byId("zoom").querySelector("img").src = event.src; byId("zoom").showModal(); });
+    card.append(image);
+  }
+  const caption = element("figcaption");
+  caption.append(element("div", "who", event.by === "person" ? "You shared" : "Shown"));
+  if (event.kind === "link") {
+    const link = element("a", null, event.caption || event.href);
+    link.href = event.href; link.target = "_blank"; link.rel = "noopener noreferrer";
+    caption.append(link);
+  } else {
+    caption.append(element("div", null, event.caption || ""));
+  }
+  card.append(caption);
+  stage.prepend(card);
+}
+byId("zoom").addEventListener("click", () => byId("zoom").close());
+
+// ---- permission asks ---------------------------------------------------------------------
+function showAsk(event) {
+  const ask = element("div", "ask");
+  ask.id = "ask-" + event.id;
+  ask.append(element("p", null, "Permission: I want to " + event.what + "."));
+  ask.append(element("p", "detail", event.detail));
+  const choices = element("div", "choices");
+  const answer = (allow) => postJson("/api/permission", { id: event.id, allow: allow });
+  const allow = element("button", "allow", "Allow"), deny = element("button", null, "Deny");
+  allow.type = deny.type = "button";
+  allow.addEventListener("click", () => answer(true));
+  deny.addEventListener("click", () => answer(false));
+  choices.append(allow, deny);
+  ask.append(choices);
+  talkLog.append(ask);
+  ask.scrollIntoView({ block: "end" });
+  deny.focus();
+}
+
+// ---- the room's events -------------------------------------------------------------------
+function handle(event) {
+  if (event.type === "state") setState(event.state);
+  else if (event.type === "heard") addLine("person", event.text);
+  else if (event.type === "say") {
+    addLine("agent", event.text);
+    if (event.audio && !event.replayed) { clipsWaiting.push(event.audio); playNext(); }
+  }
+  else if (event.type === "show") showOnStage(event);
+  else if (event.type === "ask") showAsk(event);
+  else if (event.type === "ask_done") { const ask = byId("ask-" + event.id); if (ask) ask.remove(); }
+  else if (event.type === "error") addLine("notice", event.text);
+}
+
+let failedTries = 0;
+async function listen() {
+  try {
+    const response = await fetch("/api/events", { headers: ROOM_HEADERS });
+    if (!response.ok) throw new Error("the room answered " + response.status);
+    stage.replaceChildren(); talkLog.replaceChildren();   // the room replays what was said and shown
+    failedTries = 0;
+    setState("idle");
+    const reader = response.body.getReader(), decoder = new TextDecoder();
+    let unread = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      unread += decoder.decode(value, { stream: true });
+      const lines = unread.split("\n");
+      unread = lines.pop();
+      for (const line of lines) if (line.trim()) handle(JSON.parse(line));
+    }
+    throw new Error("the room closed the line");
+  } catch (error) {
+    failedTries += 1;
+    if (failedTries > RECONNECT_TRIES) { setState("lost"); return; }   // a person reconnects from here, with a tap
+    setTimeout(listen, Math.min(1000 * failedTries, 10000));
+  }
+}
+stateLine.addEventListener("click", () => { if (stateLine.dataset.state === "lost") { failedTries = 0; listen(); } });
+
+async function postJson(path, body) {
+  const response = await fetch(path, { method: "POST", headers: { ...ROOM_HEADERS, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!response.ok) addLine("notice", (await response.json().catch(() => ({}))).error || "The room refused that.");
+  return response;
+}
+
+// ---- typing and sharing ------------------------------------------------------------------
+async function sendTyped() {
+  const text = typed.value.trim();
+  if (!text && !waitingShares.textContent) return;
+  audioReady(); stopVoice();
+  typed.value = ""; waitingShares.textContent = "";
+  await postJson("/api/say", { text: text });
+}
+byId("send").addEventListener("click", sendTyped);
+typed.addEventListener("keydown", (event) => { if (event.key === "Enter") sendTyped(); });
+
+byId("share").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  const response = await fetch("/api/share", { method: "POST", headers: { ...ROOM_HEADERS, "X-Filename": encodeURIComponent(file.name), "Content-Type": file.type || "application/octet-stream" }, body: file });
+  if (response.ok) waitingShares.textContent = "Shared. It goes with the next thing you say or send.";
+  else addLine("notice", (await response.json().catch(() => ({}))).error || "The room could not take that file.");
+});
+
+// ---- hold to talk ------------------------------------------------------------------------
+let microphone = null, recorder = null, heldChunks = [], holding = false;
+
+async function microphoneReady() {
+  if (microphone) return true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    const context = audioReady();
+    const source = context.createMediaStreamSource(stream);
+    const collector = "class Collector extends AudioWorkletProcessor { process(inputs) { const channel = inputs[0][0]; if (channel) this.port.postMessage(channel.slice(0)); return true; } } registerProcessor('collector', Collector);";
+    await context.audioWorklet.addModule(URL.createObjectURL(new Blob([collector], { type: "application/javascript" })));
+    recorder = new AudioWorkletNode(context, "collector");
+    recorder.port.onmessage = (message) => { if (holding) heldChunks.push(message.data); };
+    source.connect(recorder);
+    microphone = stream;
+    return true;
+  } catch (error) {
+    addLine("notice", "The microphone is not available. Allow it for this page, or type instead.");
+    return false;
+  }
+}
+
+function wavOfHeldSpeech() {
+  const length = heldChunks.reduce((total, chunk) => total + chunk.length, 0);
+  const heard = new Float32Array(length);
+  let at = 0;
+  for (const chunk of heldChunks) { heard.set(chunk, at); at += chunk.length; }
+  // Resample to the rate the room's ears expect, by picking the nearest earlier sample.
+  const step = audioContext.sampleRate / SPEECH_RATE, count = Math.floor(length / step);
+  const view = new DataView(new ArrayBuffer(44 + count * 2));
+  const write = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+  write(0, "RIFF"); view.setUint32(4, 36 + count * 2, true); write(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, SPEECH_RATE, true); view.setUint32(28, SPEECH_RATE * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true); write(36, "data"); view.setUint32(40, count * 2, true);
+  for (let i = 0; i < count; i++) {
+    const sample = Math.max(-1, Math.min(1, heard[Math.floor(i * step)]));
+    view.setInt16(44 + i * 2, sample * 32767, true);
+  }
+  return view.buffer;
+}
+
+async function startHolding() {
+  if (holding) return;
+  audioReady(); stopVoice();
+  fetch("/api/interrupt", { method: "POST", headers: ROOM_HEADERS });   // the agent stops talking the moment the button goes down
+  if (!(await microphoneReady())) return;
+  heldChunks = []; holding = true;
+  talkButton.dataset.held = "true"; talkButton.textContent = "Listening… let go to send";
+}
+
+async function stopHolding() {
+  if (!holding) return;
+  holding = false;
+  talkButton.dataset.held = "false"; talkButton.textContent = "Hold to talk";
+  if (heldChunks.length === 0) return;
+  waitingShares.textContent = "";
+  const response = await fetch("/api/talk", { method: "POST", headers: { ...ROOM_HEADERS, "Content-Type": "audio/wav" }, body: wavOfHeldSpeech() });
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok) addLine("notice", answer.error || "The room could not hear that.");
+  else if (!answer.heard) addLine("notice", "I did not catch anything. Hold the button while you speak.");
+}
+
+talkButton.addEventListener("pointerdown", (event) => { event.preventDefault(); talkButton.setPointerCapture(event.pointerId); startHolding(); });
+talkButton.addEventListener("pointerup", stopHolding);
+talkButton.addEventListener("pointercancel", stopHolding);
+talkButton.addEventListener("contextmenu", (event) => event.preventDefault());
+document.addEventListener("keydown", (event) => { if (event.code === "Space" && !event.repeat && document.activeElement !== typed) { event.preventDefault(); startHolding(); } });
+document.addEventListener("keyup", (event) => { if (event.code === "Space" && document.activeElement !== typed) stopHolding(); });
+
+listen();
+</script>
+</body>
+</html>
