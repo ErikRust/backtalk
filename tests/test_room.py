@@ -48,6 +48,16 @@ class WhoMayComeInBySocket(unittest.TestCase):
         del page_load["origin"], page_load["x-backtalk-room"]
         self.assertIsNone(refusal(page_load, needs_room_header=False), "a page load sends neither")
 
+    def test_the_tailnet_name_is_read_from_serves_forwarded_host(self):
+        unix_proxy = through_the_socket(host="localhost", **{"x-forwarded-host": TAILNET_HOST})
+        self.assertIsNone(refusal(unix_proxy), "serve gives a Unix socket the Host localhost")
+        self.assertIsNone(refusal(through_the_socket(host="localhost", **{"x-forwarded-host": f"{TAILNET_HOST}:443"})))
+        self.assertIn("address", refusal(through_the_socket(host="localhost", **{"x-forwarded-host": "evil.example"})))
+        self.assertIn("address", refusal(through_the_socket(host="localhost")),
+                      "localhost alone, with no forwarded name, is no way in")
+        self.assertIn("address", refusal(through_the_socket(host="localhost", **{"x-forwarded-host": TAILNET_HOST}),
+                                         local_door=True), "the local door never reads the forwarded name")
+
     def test_a_visitor_without_a_login_is_refused(self):
         visitor = through_the_socket()
         del visitor["tailscale-user-login"]

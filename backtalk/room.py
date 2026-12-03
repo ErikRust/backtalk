@@ -42,6 +42,7 @@ VOICE_FRAME_MS = 30               # the detector takes frames of 10, 20 or 30 ms
 VOICE_DETECTOR_STRICTNESS = 2     # 0 takes the most for a voice, 3 the least
 ROOM_HEADER = "x-backtalk-room"
 LOGIN_HEADER = "tailscale-user-login"
+FORWARDED_HOST_HEADER = "x-forwarded-host"   # tailscale serve sets it to the name the browser asked for
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml"}
 SHARED_TYPES = dict(IMAGE_TYPES, **{".pdf": "application/pdf", ".txt": "text/plain",
@@ -67,7 +68,10 @@ def refusal_of_request(headers: dict, port: int, allowed_hosts, allowed_logins,
     is checked against the one the room was started with:
     - the socket door (local_door False) is a Unix socket that only this
       user and `tailscale serve` can open, so every visitor arrives through
-      Tailscale and must carry an allowed login, on the tailnet name;
+      Tailscale and must carry an allowed login, on the tailnet name.
+      serve hands a Unix socket the Host "localhost" and puts the name the
+      browser asked for in X-Forwarded-Host, overwriting any the browser
+      sent, so at this door that header is the name checked;
     - the local door (local_door True) is 127.0.0.1, for trying the room on
       this machine, so the Host must be a local one and a login header is
       refused, since it means serve was pointed at the port.
@@ -83,7 +87,7 @@ def refusal_of_request(headers: dict, port: int, allowed_hosts, allowed_logins,
             return "this address is not one the room answers on"
         scheme = "http"
     else:
-        host = tailnet_host(headers.get("host"))
+        host = tailnet_host(headers.get(FORWARDED_HOST_HEADER) or headers.get("host"))
         if host not in {tailnet_host(name) for name in allowed_hosts or []}:
             return "this address is not one the room answers on"
         scheme = "https"
